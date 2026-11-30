@@ -265,7 +265,7 @@ impl Probe {
     /// 探针报告的 DAP 包长（查询过 [`Probe::query_packet_size`] 之后才准确）。
     ///
     /// The probe's DAP packet size (accurate after [`Probe::query_packet_size`]).
-    pub(crate) fn packet_size(&self) -> usize {
+    pub fn packet_size(&self) -> usize {
         self.packet_size
     }
 

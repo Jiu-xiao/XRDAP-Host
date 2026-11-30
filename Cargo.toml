@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["xrdap", "xrdap-tool", "xrdap-sim"]
+members = ["xrdap", "xrdap-tool", "xrdap-sim", "xrdap-ffi"]
 
 [workspace.package]
 version = "0.6.4"

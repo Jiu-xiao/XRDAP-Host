@@ -1,0 +1,16 @@
+[package]
+name = "xrdap-ffi"
+description = "C ABI wrapper for the xrdap host library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+xrdap = { workspace = true }
+
+[dev-dependencies]
+xrdap-sim = { path = "../xrdap-sim" }

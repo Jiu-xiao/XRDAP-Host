@@ -3849,6 +3849,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrdap-ffi"
+version = "0.6.4"
+dependencies = [
+ "xrdap",
+ "xrdap-sim",
+]
+
+[[package]]
 name = "xrdap-sim"
 version = "0.6.4"
 dependencies = [
