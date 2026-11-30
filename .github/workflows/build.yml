@@ -18,9 +18,13 @@ jobs:
           - os: windows-latest
             exe: .exe
             suffix: windows-x86_64.exe
+            ffi_src: xrdap_ffi.dll
+            ffi_dst: xrdap_ffi-windows-x86_64.dll
           - os: ubuntu-24.04
             exe: ''
             suffix: linux-x86_64
+            ffi_src: libxrdap_ffi.so
+            ffi_dst: libxrdap_ffi-linux-x86_64.so
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -54,10 +58,14 @@ jobs:
       - name: 编译 xrdap（图形界面和命令行在同一个可执行文件里）
         run: cargo build --release -p xrdap-tool
 
+      - name: 编译 xrdap-ffi 动态库
+        run: cargo build --release -p xrdap-ffi
+
       - name: 整理可执行文件
         run: |
           mkdir dist
           cp target/release/xrdap${{ matrix.exe }} dist/xrdap-${{ matrix.suffix }}
+          cp target/release/${{ matrix.ffi_src }} dist/${{ matrix.ffi_dst }}
 
       - uses: actions/upload-artifact@v4
         with:
