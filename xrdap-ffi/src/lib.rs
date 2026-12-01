@@ -19,7 +19,7 @@ use xrdap::raw::vendor::Item;
 use xrdap::watch::{HostFrame, SamplerState, Var};
 use xrdap::Error;
 
-pub const XRDAP_FFI_ABI_VERSION: u32 = 1;
+pub const XRDAP_FFI_ABI_VERSION: u32 = 2;
 
 pub const XRDAP_OK: i32 = 0;
 pub const XRDAP_ERR_INVALID_ARG: i32 = -1;
@@ -35,6 +35,7 @@ pub const XRDAP_ERR_BUFFER_TOO_SMALL: i32 = -10;
 pub const XRDAP_ERR_PANIC: i32 = -99;
 
 const FRAME_HEADER_BYTES: u32 = 32;
+const FRAME_SLOT_BYTES: u32 = 8;
 
 /// Opaque handle owning a [`Probe`] and an optional borrow-free [`SamplerState`].
 pub struct XrProbe {
@@ -63,6 +64,16 @@ pub struct XrReadItem {
     pub size: u8,
     pub id: u16,
     pub addr: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XrWriteItem {
+    pub ap: u8,
+    pub size: u8,
+    pub id: u16,
+    pub addr: u32,
+    pub value: u64,
 }
 
 #[repr(C)]
@@ -191,14 +202,15 @@ unsafe fn probe_mut<'a>(probe: *mut XrProbe) -> std::result::Result<&'a mut XrPr
 }
 
 fn validate_static_item(size: u8, addr: u32) -> std::result::Result<(), FfiError> {
-    if !matches!(size, 1 | 2 | 4) {
+    if !matches!(size, 1 | 2 | 4 | 8) {
         return Err(FfiError::invalid(format!(
-            "unsupported item size {size}: phase 1 supports 1, 2, or 4 bytes"
+            "unsupported item size {size}: supported sizes are 1, 2, 4, or 8 bytes"
         )));
     }
-    if !addr.is_multiple_of(size as u32) {
+    let align = if size == 8 { 4 } else { size as u32 };
+    if !addr.is_multiple_of(align) {
         return Err(FfiError::invalid(format!(
-            "address 0x{addr:08X} is not aligned to {size} bytes"
+            "address 0x{addr:08X} is not aligned to {align} bytes"
         )));
     }
     Ok(())
@@ -292,7 +304,7 @@ fn populate_meta(
     remaining_bytes: u32,
 ) {
     let item_count = sampler.items().len() as u32;
-    let frame_stride = FRAME_HEADER_BYTES + 4 * item_count;
+    let frame_stride = FRAME_HEADER_BYTES + FRAME_SLOT_BYTES * item_count;
     let stats = sampler.stats();
     let (clock_valid, clock_offset_us, clock_err_us) = match sampler.clock_offset() {
         Some((off, err)) => (1, off, err),
@@ -326,14 +338,12 @@ fn encode_frame(frame: &HostFrame, item_count: usize, dst: &mut [u8]) {
     let mut present_bitmap: u32 = 0;
     let mut fail_bitmap: u32 = 0;
     for i in 0..item_count {
-        let mut raw_word: u32 = 0;
+        let mut le = [0u8; 8];
         match frame.values.get(i) {
             Some(Some(Some(bytes))) => {
                 present_bitmap |= 1u32 << i;
-                let mut le = [0u8; 4];
-                let copy_len = bytes.len().min(4);
+                let copy_len = bytes.len().min(8);
                 le[..copy_len].copy_from_slice(&bytes[..copy_len]);
-                raw_word = u32::from_le_bytes(le);
             }
             Some(Some(None)) => {
                 present_bitmap |= 1u32 << i;
@@ -341,8 +351,8 @@ fn encode_frame(frame: &HostFrame, item_count: usize, dst: &mut [u8]) {
             }
             _ => {}
         }
-        let at = 32 + i * 4;
-        dst[at..at + 4].copy_from_slice(&raw_word.to_le_bytes());
+        let at = FRAME_HEADER_BYTES as usize + i * FRAME_SLOT_BYTES as usize;
+        dst[at..at + 8].copy_from_slice(&le);
     }
     dst[24..28].copy_from_slice(&present_bitmap.to_le_bytes());
     dst[28..32].copy_from_slice(&fail_bitmap.to_le_bytes());
@@ -541,13 +551,13 @@ pub unsafe extern "C" fn xrdap_info(
     })
 }
 
-/// Read `1..N` static aligned 1/2/4-byte items via `0x81 READ`.
+/// Read `1..N` static aligned 1/2/4/8-byte items via `0x81 READ` (8-byte items require 4-byte alignment).
 ///
 /// # Safety
 ///
 /// - `probe` must be a valid handle from [`xrdap_open`], exclusively accessed for this call.
 /// - `items` must be non-null, properly aligned, and valid for reads of `count` [`XrReadItem`] elements.
-/// - `out_values` must be non-null, properly aligned, and valid for writes of `count` `u32` elements.
+/// - `out_values` must be non-null, properly aligned, and valid for writes of `count` `u64` elements.
 /// - `out_statuses` must be non-null and valid for writes of `count` `u8` elements.
 /// - `err_buf` must be either null or valid for writes of `err_cap` bytes.
 #[no_mangle]
@@ -555,7 +565,7 @@ pub unsafe extern "C" fn xrdap_read_static(
     probe: *mut XrProbe,
     items: *const XrReadItem,
     count: u32,
-    out_values: *mut u32,
+    out_values: *mut u64,
     out_statuses: *mut u8,
     err_buf: *mut c_char,
     err_cap: usize,
@@ -598,12 +608,73 @@ pub unsafe extern "C" fn xrdap_read_static(
         let statuses = std::slice::from_raw_parts_mut(out_statuses, slice.len());
         for (i, res) in results.iter().enumerate() {
             statuses[i] = res.status;
-            let mut le = [0u8; 4];
+            let mut le = [0u8; 8];
             if res.status == 0 {
-                let copy_len = res.value.len().min(4);
+                let copy_len = res.value.len().min(8);
                 le[..copy_len].copy_from_slice(&res.value[..copy_len]);
             }
-            vals[i] = u32::from_le_bytes(le);
+            vals[i] = u64::from_le_bytes(le);
+        }
+        Ok(())
+    })
+}
+
+/// Write `1..N` static aligned 1/2/4/8-byte items via `0x82 WRITE` (8-byte items require 4-byte alignment).
+///
+/// # Safety
+///
+/// - `probe` must be a valid handle from [`xrdap_open`], exclusively accessed for this call.
+/// - `items` must be non-null, properly aligned, and valid for reads of `count` [`XrWriteItem`] elements.
+/// - `out_statuses` must be non-null and valid for writes of `count` `u8` elements.
+/// - `err_buf` must be either null or valid for writes of `err_cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn xrdap_write_static(
+    probe: *mut XrProbe,
+    items: *const XrWriteItem,
+    count: u32,
+    out_statuses: *mut u8,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    guard(err_buf, err_cap, || {
+        let inner = probe_mut(probe)?;
+        if count == 0 {
+            return Err(FfiError::invalid("count must be > 0"));
+        }
+        if items.is_null() || out_statuses.is_null() {
+            return Err(FfiError::invalid("items or out_statuses is null"));
+        }
+        let slice = std::slice::from_raw_parts(items, count as usize);
+        let mut rust_items = Vec::with_capacity(slice.len());
+        for it in slice {
+            validate_static_item(it.size, it.addr)?;
+            let le = it.value.to_le_bytes();
+            rust_items.push((
+                Item {
+                    ap: it.ap,
+                    id: it.id,
+                    size: it.size,
+                    base: it.addr,
+                    derefs: Vec::new(),
+                    final_off: 0,
+                },
+                le[..it.size as usize].to_vec(),
+            ));
+        }
+        let results = inner.probe.write(&rust_items)?;
+        if results.len() != slice.len() {
+            return Err(FfiError {
+                code: XRDAP_ERR_PROTOCOL,
+                message: format!(
+                    "expected {} write results, got {}",
+                    slice.len(),
+                    results.len()
+                ),
+            });
+        }
+        let statuses = std::slice::from_raw_parts_mut(out_statuses, slice.len());
+        for (i, res) in results.iter().enumerate() {
+            statuses[i] = res.status;
         }
         Ok(())
     })
@@ -684,7 +755,7 @@ pub unsafe extern "C" fn xrdap_sub_start(
     })
 }
 
-/// Poll buffered/probe frames into `out_buf` (stride `32 + 4 * item_count` bytes per frame).
+/// Poll buffered/probe frames into `out_buf` (stride `32 + 8 * item_count` bytes per frame).
 ///
 /// If `buf_cap` cannot hold even one frame, returns [`XRDAP_ERR_BUFFER_TOO_SMALL`] without
 /// discarding any pending frames.
@@ -716,7 +787,7 @@ pub unsafe extern "C" fn xrdap_sub_poll(
             .ok_or_else(|| FfiError::invalid("sampling has not been started"))?;
         let item_count = sampler.items().len();
         let stride = FRAME_HEADER_BYTES
-            .checked_add(4 * item_count as u32)
+            .checked_add(FRAME_SLOT_BYTES * item_count as u32)
             .ok_or_else(|| FfiError::invalid("frame stride overflow"))?;
         if buf_cap < stride {
             populate_meta(
@@ -781,4 +852,69 @@ pub unsafe extern "C" fn xrdap_sub_stop(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_static_item_supports_1_2_4_8_bytes() {
+        assert!(validate_static_item(1, 0x2000_0001).is_ok());
+        assert!(validate_static_item(2, 0x2000_0002).is_ok());
+        assert!(validate_static_item(4, 0x2000_0004).is_ok());
+        assert!(validate_static_item(8, 0x2000_0004).is_ok());
+        assert!(validate_static_item(8, 0x2000_0002).is_err());
+        assert!(validate_static_item(3, 0x2000_0000).is_err());
+    }
+
+    #[test]
+    fn encode_frame_packs_8_byte_slots() {
+        let frame = HostFrame {
+            tick: 7,
+            probe_us: 1234,
+            host_unix_us: 9999,
+            values: vec![
+                Some(Some(vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])),
+                Some(None),
+                None,
+            ],
+        };
+        let stride = (FRAME_HEADER_BYTES + FRAME_SLOT_BYTES * 3) as usize;
+        assert_eq!(stride, 56);
+        let mut buf = vec![0xAAu8; stride];
+        encode_frame(&frame, 3, &mut buf);
+        assert_eq!(u32::from_le_bytes(buf[24..28].try_into().unwrap()), 0b011);
+        assert_eq!(u32::from_le_bytes(buf[28..32].try_into().unwrap()), 0b010);
+        assert_eq!(
+            u64::from_le_bytes(buf[32..40].try_into().unwrap()),
+            0x8877_6655_4433_2211
+        );
+        assert_eq!(u64::from_le_bytes(buf[40..48].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(buf[48..56].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn write_static_rejects_null_handle() {
+        let item = XrWriteItem {
+            ap: 0,
+            size: 8,
+            id: 1,
+            addr: 0x2000_0000,
+            value: 0x0102_0304_0506_0708,
+        };
+        let mut st = 0u8;
+        let mut err = [0 as c_char; 128];
+        let rc = unsafe {
+            xrdap_write_static(
+                std::ptr::null_mut(),
+                &item,
+                1,
+                &mut st,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc, XRDAP_ERR_INVALID_ARG);
+    }
 }

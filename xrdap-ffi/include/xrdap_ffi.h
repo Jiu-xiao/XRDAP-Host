@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define XRDAP_FFI_ABI_VERSION 1u
+#define XRDAP_FFI_ABI_VERSION 2u
 
 #define XRDAP_OK 0
 #define XRDAP_ERR_INVALID_ARG -1
@@ -37,14 +37,22 @@ typedef struct XrVendorInfo {
 
 typedef struct XrReadItem {
     uint8_t ap;
-    uint8_t size; /* 1, 2, or 4 */
+    uint8_t size; /* 1, 2, 4, or 8 */
     uint16_t id;
     uint32_t addr;
 } XrReadItem;
 
+typedef struct XrWriteItem {
+    uint8_t ap;
+    uint8_t size; /* 1, 2, 4, or 8 */
+    uint16_t id;
+    uint32_t addr;
+    uint64_t value;
+} XrWriteItem;
+
 typedef struct XrSubItem {
     uint8_t ap;
-    uint8_t size; /* 1, 2, or 4 */
+    uint8_t size; /* 1, 2, 4, or 8 */
     uint16_t id;
     uint32_t addr;
     uint16_t div;
@@ -59,8 +67,8 @@ typedef struct XrSubItem {
  *   offset 16 (8B): int64_t  host_unix_us (monotonic within a sampling run)
  *   offset 24 (4B): uint32_t present_bitmap (bit i == 1 when item i was due)
  *   offset 28 (4B): uint32_t fail_bitmap    (bit i == 1 when item i was due and failed)
- *   offset 32 (4*N): uint32_t raw_values[item_count] (zero-extended raw LE bytes; 0 if absent/failed)
- * Total frame stride = 32 + 4 * item_count bytes.
+ *   offset 32 (8*N): uint64_t raw_values[item_count] (zero-extended raw LE bytes; 0 if absent/failed)
+ * Total frame stride = 32 + 8 * item_count bytes.
  */
 typedef struct XrPollMeta {
     uint32_t abi_version;
@@ -131,7 +139,16 @@ int32_t xrdap_read_static(
     XrProbe *probe,
     const XrReadItem *items,
     uint32_t count,
-    uint32_t *out_values,
+    uint64_t *out_values,
+    uint8_t *out_statuses,
+    char *err_buf,
+    size_t err_cap
+);
+
+int32_t xrdap_write_static(
+    XrProbe *probe,
+    const XrWriteItem *items,
+    uint32_t count,
     uint8_t *out_statuses,
     char *err_buf,
     size_t err_cap
