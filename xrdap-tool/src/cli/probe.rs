@@ -204,6 +204,85 @@ pub fn cmd_info(probe: &mut Probe, clock: Option<u32>, out: &mut dyn Write) -> C
     Ok(())
 }
 
+/// 查询并打印探针诊断统计（控制口 `kOpDiag = 0x40`；`remote` 为 true 时经 `0x30` 转发）。
+pub fn cmd_diag(probe: &mut Probe, remote: bool, out: &mut dyn Write) -> CliResult {
+    let d = if remote {
+        probe.remote_diag()?
+    } else {
+        probe.diag()?
+    };
+    let target = if remote {
+        trf!(
+            "{} (remote via 0x30)",
+            "{}（经 0x30 转发远端）",
+            probe.describe()
+        )
+    } else {
+        probe.describe()
+    };
+    writeln!(out, "{}", trf!("Link: {target}", "连接：{target}"))?;
+    let flags = d.flag_names();
+    let flag_text = if flags.is_empty() {
+        tr("none", "无").to_string()
+    } else {
+        flags.join(tr(", ", "、"))
+    };
+    writeln!(
+        out,
+        "{}",
+        trf!(
+            "Flags: {flag_text} (0x{:02X})",
+            "状态：{flag_text}（0x{:02X}）",
+            d.flags
+        )
+    )?;
+    writeln!(
+        out,
+        "{}",
+        trf!(
+            "Heap: free {} B, min {} B",
+            "堆：空闲 {} B，最低 {} B",
+            d.free_heap,
+            d.min_free_heap
+        )
+    )?;
+    writeln!(
+        out,
+        "{}",
+        trf!(
+            "Uptime: {:.3} s ({} ms)",
+            "运行时间：{:.3} s（{} ms）",
+            d.uptime_ms as f64 / 1000.0,
+            d.uptime_ms
+        )
+    )?;
+    writeln!(
+        out,
+        "{}",
+        trf!(
+            "Radio: tx {}, rx {}, err {}",
+            "射频：发 {}，收 {}，错 {}",
+            d.radio_tx,
+            d.radio_rx,
+            d.radio_err
+        )
+    )?;
+    writeln!(
+        out,
+        "{}",
+        trf!(
+            "UART: tx {} B, rx {} B, tx_drop {} B, rx_drop {} B, retries {}",
+            "串口：发 {} B，收 {} B，发丢 {} B，收丢 {} B，重传 {}",
+            d.uart_tx_bytes,
+            d.uart_rx_bytes,
+            d.uart_tx_drop,
+            d.uart_rx_drop,
+            d.uart_retries
+        )
+    )?;
+    Ok(())
+}
+
 /// Wi-Fi 的查询、保存、清除。`input` 是 `--password-stdin` 读密码的地方。
 pub fn cmd_wifi(
     probe: &mut Probe,

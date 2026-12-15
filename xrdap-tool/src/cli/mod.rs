@@ -6,6 +6,7 @@ mod memory;
 mod probe;
 mod share;
 mod text;
+mod uart;
 mod watch;
 
 use std::io::Write;
@@ -19,6 +20,7 @@ use xrdap::lang::tr;
 use xrdap::trf;
 
 pub use connect::{ElfOpts, ProbeOpts, TargetOpts};
+pub use uart::{cmd_uart, cmd_uart_with_input, UartOpts};
 pub use watch::{cmd_watch, WatchOpts};
 
 use connect::{open_probe, open_target, print_notes};
@@ -304,6 +306,40 @@ pub enum Cmd {
 
     #[command(
         about = tr(
+            "Query probe diagnostics via control op 0x40 (heap, min heap, uptime, radio and UART counters)",
+            "经控制口 0x40 查询探针诊断统计（堆、最低堆、运行时间、射频与串口计数）",
+        ),
+        help_template = template(),
+        disable_help_flag = true,
+        next_help_heading = options()
+    )]
+    Diag {
+        #[command(flatten)]
+        probe: ProbeOpts,
+        #[arg(long, help = tr(
+            "Forward the diagnostic query over radio (0x30) to the paired remote probe",
+            "经无线链路（0x30）转发查询配对的远端探针诊断统计",
+        ))]
+        remote: bool,
+    },
+
+    #[command(
+        about = tr(
+            "Configure probe UART parameters (control op 0x41) and bridge the Wi-Fi Raw TCP 3242 \
+             serial stream (Ctrl-C stops)",
+            "通过控制口 0x41 配置探针串口参数，并直连 Wi-Fi Raw TCP 3242 无线串口字节流（按 Ctrl-C 退出）",
+        ),
+        help_template = template(),
+        disable_help_flag = true,
+        next_help_heading = options()
+    )]
+    Uart {
+        #[command(flatten)]
+        opts: UartOpts,
+    },
+
+    #[command(
+        about = tr(
             "Query, set or clear the probe's Wi-Fi credentials (over DAP itself, no separate \
              serial terminal needed)",
             "查询、设置、清除探针的 Wi-Fi 热点参数（经 DAP 本身，不用另开串口终端）",
@@ -498,6 +534,11 @@ pub fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write, stop: &AtomicBool
         Cmd::Halt { conn } => core(&conn, CoreOp::Halt, out, err),
         Cmd::Run { conn } => core(&conn, CoreOp::Run, out, err),
         Cmd::Reset { conn, halt } => core(&conn, CoreOp::Reset { halt }, out, err),
+        Cmd::Diag { probe, remote } => {
+            let mut p = open_probe(&probe, err)?;
+            probe::cmd_diag(&mut p, remote, out)
+        }
+        Cmd::Uart { opts } => uart::cmd_uart(&opts, out, err, stop),
         Cmd::Wifi { op } => {
             let (WifiCmd::Status { probe } | WifiCmd::Set { probe, .. } | WifiCmd::Clear { probe }) =
                 &op;

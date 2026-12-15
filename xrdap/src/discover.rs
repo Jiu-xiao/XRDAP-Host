@@ -59,6 +59,23 @@ pub struct Found {
     ///
     /// Extra note, e.g. the mDNS host name
     pub note: Option<String>,
+    /// 无线串口 Raw TCP 端口（来自 mDNS TXT `uart_port`，缺省 3242）；非 TCP 连接为 None。
+    ///
+    /// Wireless UART raw TCP port (from mDNS TXT `uart_port`, default 3242); None for non-TCP links.
+    pub uart_port: Option<u16>,
+}
+
+impl Found {
+    /// 局域网探针的无线串口 Raw TCP 地址（`IP:uart_port`，缺省 3242）；非 TCP 连接返回 None。
+    ///
+    /// Wireless UART raw TCP address (`IP:uart_port`, default 3242) for a LAN link; None otherwise.
+    pub fn uart_addr(&self) -> Option<String> {
+        let Addr::Tcp { host } = &self.addr else {
+            return None;
+        };
+        let port = self.uart_port.unwrap_or(crate::uart::DEFAULT_PORT);
+        Some(crate::uart::replace_port(host, port))
+    }
 }
 
 /// 一块探针和它所有可达的连接。
@@ -97,6 +114,22 @@ impl ProbeEntry {
         };
         let (sn, t) = (sn.to_ascii_uppercase(), text.trim().to_ascii_uppercase());
         !t.is_empty() && (sn == t || sn.ends_with(&t))
+    }
+
+    /// 探针的局域网 TCP 连接（若有）。
+    ///
+    /// The probe's LAN TCP link, if any.
+    pub fn tcp_link(&self) -> Option<&Found> {
+        self.links
+            .iter()
+            .find(|l| matches!(l.addr, Addr::Tcp { .. }))
+    }
+
+    /// 探针的无线串口 Raw TCP 地址（`IP:uart_port`，缺省 3242）。
+    ///
+    /// The probe's wireless UART raw TCP address (`IP:uart_port`, default 3242).
+    pub fn uart_addr(&self) -> Option<String> {
+        self.tcp_link().and_then(Found::uart_addr)
     }
 }
 
@@ -147,6 +180,7 @@ pub fn usb() -> Result<Vec<Found>> {
             serial: p.serial,
             product: p.product,
             note: None,
+            uart_port: None,
         })
         .collect())
 }
@@ -327,6 +361,7 @@ pub fn ask_serial(info: &SerialPortInfo, wait: Duration) -> Option<Found> {
             port: info.port.clone(),
         },
         note: None,
+        uart_port: None,
     })
 }
 
@@ -348,6 +383,7 @@ fn serial_by_descriptor(ports: &[SerialPortInfo]) -> Vec<Found> {
                     "{}，按 USB 描述符识别",
                     p.chip.name()
                 )),
+                uart_port: None,
             })
         })
         .collect()
@@ -358,10 +394,40 @@ fn serial_by_descriptor(ports: &[SerialPortInfo]) -> Vec<Found> {
 /// The mDNS service type.
 pub(crate) const MDNS_SERVICE: &str = "_xrdap._tcp.local.";
 
+/// 解析 mDNS TXT 的 `uart_port` 字段；缺省或非法时回落到 [`crate::uart::DEFAULT_PORT`]（3242）。
+///
+/// Parse the mDNS TXT `uart_port` property; falls back to [`crate::uart::DEFAULT_PORT`] (3242)
+/// when absent or invalid.
+pub(crate) fn parse_uart_port(raw: Option<&str>) -> u16 {
+    raw.and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(crate::uart::DEFAULT_PORT)
+}
+
+/// 根据 mDNS 解析出的地址和 TXT 属性构造 [`Found`]。
+fn found_from_mdns(
+    ip: std::net::Ipv4Addr,
+    port: u16,
+    hostname: &str,
+    serial: Option<&str>,
+    chip: Option<&str>,
+    uart_port: Option<&str>,
+) -> Found {
+    Found {
+        serial: serial.map(str::to_string),
+        product: chip.map(|c| product_from_chip(c).to_string()),
+        addr: Addr::Tcp {
+            host: format!("{ip}:{port}"),
+        },
+        note: Some(hostname.trim_end_matches('.').to_string()),
+        uart_port: Some(parse_uart_port(uart_port)),
+    }
+}
+
 /// 局域网里经 mDNS 广播的探针，浏览 `time` 这么久。
 ///
 /// Probes advertised over mDNS on the LAN, browsing for `time`.
-pub(crate) fn mdns(time: Duration) -> Result<Vec<Found>> {
+pub fn mdns(time: Duration) -> Result<Vec<Found>> {
     let err = |e: mdns_sd::Error| crate::Error::Io(crate::trf!("mDNS: {e}", "mDNS：{e}"));
     let daemon = mdns_sd::ServiceDaemon::new().map_err(err)?;
     let rx = daemon.browse(MDNS_SERVICE).map_err(err)?;
@@ -378,16 +444,14 @@ pub(crate) fn mdns(time: Duration) -> Result<Vec<Found>> {
             continue;
         };
         let props = &info.txt_properties;
-        let found = Found {
-            serial: props.get_property_val_str("serial").map(str::to_string),
-            product: props
-                .get_property_val_str("chip")
-                .map(|c| product_from_chip(c).to_string()),
-            addr: Addr::Tcp {
-                host: format!("{ip}:{}", info.get_port()),
-            },
-            note: Some(info.get_hostname().trim_end_matches('.').to_string()),
-        };
+        let found = found_from_mdns(
+            ip,
+            info.get_port(),
+            info.get_hostname(),
+            props.get_property_val_str("serial"),
+            props.get_property_val_str("chip"),
+            props.get_property_val_str("uart_port"),
+        );
         if !out.contains(&found) {
             out.push(found);
         }
@@ -484,11 +548,13 @@ mod tests {
     use super::*;
 
     fn found(sn: &str, addr: Addr) -> Found {
+        let uart_port = matches!(addr, Addr::Tcp { .. }).then_some(crate::uart::DEFAULT_PORT);
         Found {
             serial: Some(sn.into()),
             product: Some("XR-DAP-S3".into()),
             addr,
             note: None,
+            uart_port,
         }
     }
 
@@ -579,6 +645,43 @@ mod tests {
         ] {
             assert_eq!(product_from_chip(chip), product);
         }
+    }
+
+    /// mDNS TXT `uart_port` 解析：有效值优先，缺省、0 或非数字回落到 3242。
+    #[test]
+    fn mdns_uart_port_parsing_and_default() {
+        assert_eq!(parse_uart_port(None), 3242);
+        assert_eq!(parse_uart_port(Some("3242")), 3242);
+        assert_eq!(parse_uart_port(Some("4000")), 4000);
+        assert_eq!(parse_uart_port(Some(" 3245 ")), 3245);
+        assert_eq!(parse_uart_port(Some("0")), 3242);
+        assert_eq!(parse_uart_port(Some("invalid")), 3242);
+
+        let ip = std::net::Ipv4Addr::new(192, 168, 1, 20);
+        let custom = found_from_mdns(
+            ip,
+            3241,
+            "xrdap-aabbcc.local.",
+            Some("XRobot-XRDAP-AABBCCDDEEFF"),
+            Some("esp32s3"),
+            Some("3333"),
+        );
+        assert_eq!(custom.uart_port, Some(3333));
+        assert_eq!(custom.uart_addr().as_deref(), Some("192.168.1.20:3333"));
+
+        let default = found_from_mdns(
+            ip,
+            3241,
+            "xrdap-aabbcc.local.",
+            Some("XRobot-XRDAP-AABBCCDDEEFF"),
+            Some("esp32s3"),
+            None,
+        );
+        assert_eq!(default.uart_port, Some(3242));
+        assert_eq!(default.uart_addr().as_deref(), Some("192.168.1.20:3242"));
+
+        let grouped = group(vec![default]);
+        assert_eq!(grouped[0].uart_addr().as_deref(), Some("192.168.1.20:3242"));
     }
 
     #[test]

@@ -20,6 +20,8 @@ Each command accepts only the options it uses, written after the command; `xrdap
 | `write var=value...` | Writes variables and reads them back | probe options, `--clock`, `--elf` |
 | `watch var[@div[:phase]]...` | Periodic sampling on the probe | probe options, `--clock`, `--elf`, `--period`, `--csv`, `--duration`, `--no-overwrite`, `--all` |
 | `halt`, `run`, `reset` | Halts, resumes, resets the target core | probe options, `--clock`; `reset` also `--halt` |
+| `diag` | Queries probe diagnostics via control op `0x40` (heap, radio, UART) | probe options, `--remote` |
+| `uart` | Configures UART via control op `0x41` and bridges Wi-Fi Raw TCP 3242 | `-p`, `--addr`, `--baud`, `--data-bits`, `--parity`, `--stop-bits`, `--config-only`, `--remote`, `--probe-baud`, `--timeout-ms` |
 | `wifi status`, `wifi set ssid [password]`, `wifi clear` | The probe's Wi-Fi | probe options; `set` also `--password-stdin` |
 | `share usbip`, `share openocd` | Shares the probe with other debug tools | probe options, `--listen` |
 
@@ -43,7 +45,7 @@ The probe options are `-p`, `--baud` and `--timeout-ms`.
 | `--listen` | Listening address of the share | `127.0.0.1:3240` (usbip), `127.0.0.1:3241` (openocd) |
 | `--ask-serial` | `list` opens each serial port and sends DAP_Info | Lists the ports only |
 
-`watch` and `share` run until Ctrl-C. The first Ctrl-C ends them normally: `watch` stops sampling and reads the frames left in the buffer, `share` disconnects the client; a second Ctrl-C exits at once.
+`watch`, `uart` and `share` run until Ctrl-C. The first Ctrl-C ends them normally: `watch` stops sampling and reads the frames left in the buffer, `uart` closes the wireless UART TCP connection, `share` disconnects the client; a second Ctrl-C exits at once.
 
 ## Probes
 

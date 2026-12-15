@@ -8,6 +8,7 @@
 //! directly, such as a new transport or a simulated probe. It follows the protocol document and
 //! its interface is not kept stable.
 
+pub mod control;
 pub mod frame;
 pub mod transport;
 pub mod vendor;

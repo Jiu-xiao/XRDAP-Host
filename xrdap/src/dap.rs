@@ -6,16 +6,17 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::bytes::le_u32;
+use crate::lang::tr;
+use crate::raw::control::{self, DiagInfo, UartConfig, UartConfigReply};
 use crate::raw::transport::Transport;
 use crate::raw::vendor::wifi::{self, WifiStatus};
+use crate::raw::vendor::{self, Item, ItemResult, SubItem, SubRead, VendorInfo};
+use crate::{trf, Error, Result};
 
-/// INFO 功能位 5:探针有控制口。
+/// INFO 功能位 5：探针有控制口。
 ///
 /// INFO feature bit 5: the probe has a control port.
 const FEATURE_CONTROL: u32 = 1 << 5;
-use crate::lang::tr;
-use crate::raw::vendor::{self, Item, ItemResult, SubItem, SubRead, VendorInfo};
-use crate::{trf, Error, Result};
 
 /// DAP_Info 项：厂商名。
 ///
@@ -850,6 +851,99 @@ impl Probe {
     /// joins a Wi-Fi network.
     pub fn wifi_clear(&mut self) -> Result<()> {
         wifi::parse_reply(&self.wifi_xfer(&wifi::clear_request())?)
+    }
+
+    // -------------------------------------------------------------- 控制口（0x30/0x40/0x41）
+
+    /// 经控制口发一个请求（`op + 载荷`），返回应答（`op + 状态 + 载荷`）。
+    /// 只有探针的 INFO 报告支持控制口（功能位 bit5）时才会发送。
+    ///
+    /// Send a control port request (`op + payload`) and return its answer (`op + status + payload`).
+    /// Sent only when INFO reports control port support (feature bit 5).
+    pub fn control(&mut self, request: &[u8]) -> Result<Vec<u8>> {
+        if request.is_empty() {
+            return Err(Error::usage(tr(
+                "A control port request cannot be empty",
+                "控制口请求不能是空的",
+            )));
+        }
+        let has_control = self
+            .vendor_info()
+            .map(|info| info.features & FEATURE_CONTROL != 0)
+            .unwrap_or(false);
+        if !has_control {
+            return Err(Error::protocol(tr(
+                "The probe firmware does not support the control port",
+                "探针固件不支持控制口",
+            )));
+        }
+        self.t.control(request)?.ok_or_else(|| {
+            Error::protocol(tr(
+                "This link does not support the control port, or the probe rejected the request",
+                "当前链路不支持控制口，或探针拒绝了该请求",
+            ))
+        })
+    }
+
+    /// 经无线链路转发一个控制请求到远端探针（`Radio::Op::kForward = 0x30`），返回远端应答。
+    ///
+    /// Forward a control request over the radio link (`Radio::Op::kForward = 0x30`) and return
+    /// the peer's answer.
+    pub fn control_forward(&mut self, inner_request: &[u8]) -> Result<Vec<u8>> {
+        let req = control::forward_request(inner_request)?;
+        let resp = self.control(&req)?;
+        Ok(control::check_forwarded(&resp)?.to_vec())
+    }
+
+    /// 查询探针诊断统计（控制口 `kOpDiag = 0x40`）。
+    ///
+    /// Query probe diagnostics (control op `kOpDiag = 0x40`).
+    pub fn diag(&mut self) -> Result<DiagInfo> {
+        let resp = self.control(&control::diag_request())?;
+        control::parse_diag(&resp)
+    }
+
+    /// 经无线链路转发查询远端探针诊断统计（`0x30` + `0x40`）。
+    ///
+    /// Query the paired remote probe's diagnostics over the radio link (`0x30` + `0x40`).
+    pub fn remote_diag(&mut self) -> Result<DiagInfo> {
+        let resp = self.control_forward(&control::diag_request())?;
+        control::parse_diag(&resp)
+    }
+
+    /// 查询探针 UART 线缆参数（控制口 `kOpUartConfig = 0x41`）。
+    ///
+    /// Query the probe's UART line configuration (control op `kOpUartConfig = 0x41`).
+    pub fn uart_config(&mut self) -> Result<UartConfigReply> {
+        let resp = self.control(&control::uart_config_query_request())?;
+        control::parse_uart_config(&resp)
+    }
+
+    /// 设置探针 UART 线缆参数（控制口 `kOpUartConfig = 0x41`），返回探针生效后的参数与标志。
+    ///
+    /// Set the probe's UART line configuration (control op `kOpUartConfig = 0x41`) and return
+    /// the active configuration and flags.
+    pub fn set_uart_config(&mut self, cfg: &UartConfig) -> Result<UartConfigReply> {
+        let req = control::uart_config_set_request(cfg)?;
+        let resp = self.control(&req)?;
+        control::parse_uart_config(&resp)
+    }
+
+    /// 经无线链路转发查询远端探针 UART 线缆参数（`0x30` + `0x41`）。
+    ///
+    /// Query the paired remote probe's UART line configuration (`0x30` + `0x41`).
+    pub fn remote_uart_config(&mut self) -> Result<UartConfigReply> {
+        let resp = self.control_forward(&control::uart_config_query_request())?;
+        control::parse_uart_config(&resp)
+    }
+
+    /// 经无线链路转发设置远端探针 UART 线缆参数（`0x30` + `0x41`）。
+    ///
+    /// Set the paired remote probe's UART line configuration (`0x30` + `0x41`).
+    pub fn set_remote_uart_config(&mut self, cfg: &UartConfig) -> Result<UartConfigReply> {
+        let req = control::uart_config_set_request(cfg)?;
+        let resp = self.control_forward(&req)?;
+        control::parse_uart_config(&resp)
     }
 }
 

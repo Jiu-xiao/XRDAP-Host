@@ -34,8 +34,9 @@
 //! | [`watch`]、[`csv`] | 探针端采样、CSV 记录 / Probe-side sampling, CSV records |
 //! | [`cortex`] | 内核状态和停住、继续、复位 / Core state, halt, resume, reset |
 //! | [`share`] | 把探针共享成 USB/IP 设备或 OpenOCD TCP 后端 / Share a probe over USB/IP or as an OpenOCD TCP backend |
+//! | [`uart`] | Wi-Fi 无线串口 Raw TCP 3242 客户端 / Wi-Fi wireless UART raw TCP 3242 client |
 //! | [`lang`] | 输出语言（中文或英文） / Output language (Chinese or English) |
-//! | [`raw`] | 协议层：厂商命令编码、串口/TCP 帧、三种传输 / Protocol layer: vendor encoding, serial/TCP framing, transports |
+//! | [`raw`] | 协议层：厂商命令、控制口编码、串口/TCP 帧、三种传输 / Protocol layer: vendor/control encoding, serial/TCP framing, transports |
 //!
 //! 字节格式见协议文档：<https://github.com/Jiu-xiao/XRDAP-Core/blob/main/docs/protocol.md>。
 //! 完整示例在 `examples/`。
@@ -59,8 +60,10 @@ pub mod open;
 pub mod raw;
 pub mod share;
 pub mod types;
+pub mod uart;
 pub mod watch;
 
 pub use error::{Error, Result};
+pub use raw::control::{DiagInfo, UartConfig, UartConfigReply, UartParity, UartStopBits};
 pub use raw::vendor::wifi::WifiStatus;
 pub use raw::vendor::{item_status_text, Item, ItemResult};

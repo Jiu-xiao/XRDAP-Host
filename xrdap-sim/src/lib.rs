@@ -29,6 +29,12 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use xrdap::raw::control::{
+    self, DiagInfo, UartConfig, UartParity, UartStopBits, DIAG_FLAG_SAMPLING, OP_DIAG,
+    OP_RADIO_FORWARD, OP_UART_CONFIG, RADIO_STATUS_BAD_REQUEST, RADIO_STATUS_NOT_PAIRED,
+    RADIO_STATUS_TIMEOUT, STATUS_BAD_REQUEST, UART_CONFIG_SET_REQUEST_SIZE, UART_FLAG_ACTIVE,
+    UART_FLAG_REMOTE,
+};
 use xrdap::raw::frame::{
     tcp_frame, TCP_HEADER_LEN, TCP_MAGIC, TCP_TYPE_CONTROL_REQUEST, TCP_TYPE_CONTROL_RESPONSE,
     TCP_TYPE_REQUEST, TCP_TYPE_RESPONSE,
@@ -116,12 +122,27 @@ struct Core {
     reset_seen: bool,
 }
 
+/// 模拟远端探针的无线转发状态。
+#[derive(Clone)]
+enum RemotePeer {
+    NotPaired,
+    Timeout,
+    Ready {
+        diag: DiagInfo,
+        uart_config: UartConfig,
+    },
+}
+
 struct State {
     /// 功能位（INFO 偏移 3）
     features: u32,
     /// 控制口 SEND 能带的最长请求
     control_limit: usize,
     control_requests: Vec<Vec<u8>>,
+    diag: DiagInfo,
+    uart_config: UartConfig,
+    uart_flags: u8,
+    remote: RemotePeer,
     regions: Vec<Region>,
     counters: Vec<Counter>,
     /// 计数器的零点（探针时间）；系统复位时重新开始
@@ -171,6 +192,15 @@ impl Sim {
             features: FEATURES,
             control_limit: usize::MAX,
             control_requests: Vec::new(),
+            diag: DiagInfo {
+                free_heap: 131_072,
+                min_free_heap: 98_304,
+                uptime_ms: 1_000,
+                ..DiagInfo::default()
+            },
+            uart_config: UartConfig::default(),
+            uart_flags: UART_FLAG_ACTIVE,
+            remote: RemotePeer::NotPaired,
             regions: vec![
                 Region {
                     start: FLASH,
@@ -307,6 +337,65 @@ impl Sim {
     /// 保存的 Wi-Fi 热点名。
     pub fn wifi_ssid(&self) -> String {
         String::from_utf8_lossy(&self.st().wifi_ssid).into_owned()
+    }
+
+    /// 设置本地探针在 `kOpDiag (0x40)` 中返回的诊断快照。
+    pub fn set_diag(&self, info: DiagInfo) {
+        self.st().diag = info;
+    }
+
+    /// 配置模拟的无线远端探针（供 `Radio::Op::kForward = 0x30` 测试用）。
+    pub fn set_remote_diag(&self, info: Option<DiagInfo>) {
+        let mut st = self.st();
+        st.remote = match info {
+            Some(diag) => RemotePeer::Ready {
+                diag,
+                uart_config: UartConfig::default(),
+            },
+            None => RemotePeer::NotPaired,
+        };
+    }
+
+    /// 让 `Radio::Op::kForward (0x30)` 模拟远端无应答超时（状态 1）。
+    pub fn set_remote_timeout(&self) {
+        self.st().remote = RemotePeer::Timeout;
+    }
+
+    /// 当前 UART 线缆参数（经 `kOpUartConfig = 0x41` 修改后更新）。
+    pub fn uart_config(&self) -> UartConfig {
+        self.st().uart_config
+    }
+
+    /// 设置 `kOpUartConfig (0x41)` 返回的状态标志。
+    pub fn set_uart_flags(&self, flags: u8) {
+        self.st().uart_flags = flags;
+    }
+
+    /// 启动一个 Raw TCP 回显串口服务（模拟探针 TCP 3242），返回监听地址。
+    /// 收到的每个字节原样回写；可选在连接建立时先发送 `banner`。
+    pub fn serve_uart_tcp(&self, banner: Vec<u8>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("监听本机串口端口");
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.set_nodelay(true);
+                if !banner.is_empty() && stream.write_all(&banner).is_err() {
+                    continue;
+                }
+                let _ = stream.flush();
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                }
+            }
+        });
+        addr
     }
 
     /// 到现在为止收到的全部请求。
@@ -494,19 +583,103 @@ impl State {
         self.features & FEATURE_CONTROL != 0
     }
 
-    /// 一个控制请求，`op + 载荷`（协议文档 3.7.1 节）。Wi-Fi 操作的 op 和载荷与 0x86 相同，只是请求
-    /// 没有 `86`，应答第 1 字节是 op；别的操作这个模拟探针没有。不影响连接和采样。
+    /// 一个控制请求，`op + 载荷`（协议文档 3.7.1、8.3 节）。
+    /// 支持 Wi-Fi（0x00..=0x02）、无线转发（0x30）、诊断（0x40）、UART 配置（0x41）。不影响连接和采样。
     fn control(&mut self, req: &[u8]) -> Vec<u8> {
         self.control_requests.push(req.to_vec());
-        let op = req[0];
-        if self.features & FEATURE_WIFI == 0 || op > 2 {
-            return vec![op, CONTROL_UNSUPPORTED];
+        if req.is_empty() {
+            return vec![0x00, STATUS_BAD_REQUEST];
         }
-        let mut dap = vec![0x86];
-        dap.extend_from_slice(req);
-        let mut answer = self.wifi(&dap);
-        answer[0] = op;
-        answer
+        let op = req[0];
+        match op {
+            0..=2 => {
+                if self.features & FEATURE_WIFI == 0 {
+                    return vec![op, CONTROL_UNSUPPORTED];
+                }
+                let mut dap = vec![0x86];
+                dap.extend_from_slice(req);
+                let mut answer = self.wifi(&dap);
+                answer[0] = op;
+                answer
+            }
+            OP_DIAG => self.handle_diag(req),
+            OP_UART_CONFIG => self.handle_uart_config(req),
+            OP_RADIO_FORWARD => self.handle_forward(req),
+            _ => vec![op, CONTROL_UNSUPPORTED],
+        }
+    }
+
+    fn handle_diag(&self, req: &[u8]) -> Vec<u8> {
+        if req.len() != 1 {
+            return vec![OP_DIAG, STATUS_BAD_REQUEST];
+        }
+        let mut info = self.diag;
+        if self.active {
+            info.flags |= DIAG_FLAG_SAMPLING;
+        }
+        control::encode_diag_response(&info).to_vec()
+    }
+
+    fn handle_uart_config(&mut self, req: &[u8]) -> Vec<u8> {
+        let mut cfg = self.uart_config;
+        let flags = self.uart_flags;
+        let resp = Self::apply_uart_config(req, &mut cfg, flags);
+        self.uart_config = cfg;
+        resp
+    }
+
+    fn apply_uart_config(req: &[u8], cfg: &mut UartConfig, flags: u8) -> Vec<u8> {
+        if req.len() == 1 {
+            return control::encode_uart_config_response(cfg, flags).to_vec();
+        }
+        if req.len() != UART_CONFIG_SET_REQUEST_SIZE {
+            return vec![OP_UART_CONFIG, STATUS_BAD_REQUEST];
+        }
+        let data_bits = req[1];
+        let Some(parity) = UartParity::from_u8(req[2]) else {
+            return vec![OP_UART_CONFIG, STATUS_BAD_REQUEST];
+        };
+        let Some(stop_bits) = UartStopBits::from_u8(req[3]) else {
+            return vec![OP_UART_CONFIG, STATUS_BAD_REQUEST];
+        };
+        let baud = u32_at(req, 4);
+        let line_state = req[8];
+        let parsed = UartConfig {
+            baud,
+            data_bits,
+            parity,
+            stop_bits,
+            line_state,
+        };
+        if parsed.validate().is_err() {
+            return vec![OP_UART_CONFIG, STATUS_BAD_REQUEST];
+        }
+        *cfg = parsed;
+        control::encode_uart_config_response(cfg, flags).to_vec()
+    }
+
+    fn handle_forward(&mut self, req: &[u8]) -> Vec<u8> {
+        if req.len() < 2 || req[1] == OP_RADIO_FORWARD {
+            return vec![OP_RADIO_FORWARD, RADIO_STATUS_BAD_REQUEST];
+        }
+        let inner = &req[1..];
+        match &mut self.remote {
+            RemotePeer::NotPaired => vec![OP_RADIO_FORWARD, RADIO_STATUS_NOT_PAIRED],
+            RemotePeer::Timeout => vec![OP_RADIO_FORWARD, RADIO_STATUS_TIMEOUT],
+            RemotePeer::Ready { diag, uart_config } => match inner[0] {
+                OP_DIAG => {
+                    if inner.len() != 1 {
+                        vec![OP_DIAG, STATUS_BAD_REQUEST]
+                    } else {
+                        control::encode_diag_response(diag).to_vec()
+                    }
+                }
+                OP_UART_CONFIG => {
+                    Self::apply_uart_config(inner, uart_config, UART_FLAG_ACTIVE | UART_FLAG_REMOTE)
+                }
+                other => vec![other, CONTROL_UNSUPPORTED],
+            },
+        }
     }
 
     /// 连接作废：扩展命令要求重新 DAP_Connect，正在进行的采样停止（协议文档 3.1 节）。

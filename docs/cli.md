@@ -20,6 +20,8 @@
 | `write 变量=值...` | 写变量并读回 | 探针选项、`--clock`、`--elf` |
 | `watch 变量[@分频[:相位]]...` | 由探针按周期采样 | 探针选项、`--clock`、`--elf`、`--period`、`--csv`、`--duration`、`--no-overwrite`、`--all` |
 | `halt`、`run`、`reset` | 停住、继续、复位目标内核 | 探针选项、`--clock`；`reset` 另有 `--halt` |
+| `diag` | 经控制口 `0x40` 查询探针诊断统计（堆、射频、串口） | 探针选项、`--remote` |
+| `uart` | 经控制口 `0x41` 配置串口并直连 Wi-Fi Raw TCP 3242 字节流 | `-p`、`--addr`、`--baud`、`--data-bits`、`--parity`、`--stop-bits`、`--config-only`、`--remote`、`--probe-baud`、`--timeout-ms` |
 | `wifi status`、`wifi set 热点 [密码]`、`wifi clear` | 探针的 Wi-Fi | 探针选项；`set` 另有 `--password-stdin` |
 | `share usbip`、`share openocd` | 把探针共享给其他调试工具 | 探针选项、`--listen` |
 
@@ -43,7 +45,7 @@
 | `--listen` | 共享的监听地址 | `127.0.0.1:3240`（usbip）、`127.0.0.1:3241`（openocd） |
 | `--ask-serial` | `list` 逐个打开串口，发 DAP_Info 询问 | 只列出串口 |
 
-`watch` 和 `share` 运行到 Ctrl-C 为止。第一次 Ctrl-C 让它们正常结束：`watch` 停止采样并读完缓冲中的帧，`share` 断开客户端；第二次 Ctrl-C 立即退出。
+`watch`、`uart` 和 `share` 运行到 Ctrl-C 为止。第一次 Ctrl-C 让它们正常结束：`watch` 停止采样并读完缓冲中的帧，`uart` 断开无线串口连接，`share` 断开客户端；第二次 Ctrl-C 立即退出。
 
 ## 探针
 

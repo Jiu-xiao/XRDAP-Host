@@ -394,6 +394,28 @@ fn options_belong_to_their_commands() {
         "0.0.0.0:3240"
     ])
     .is_ok());
+    assert!(parse(&["xrdap", "diag", "-p", "COM3", "--remote"]).is_ok());
+    assert!(parse(&["xrdap", "diag", "--elf", "app.elf"]).is_err());
+    assert!(parse(&[
+        "xrdap",
+        "uart",
+        "--addr",
+        "192.168.1.20:3242",
+        "--baud",
+        "921600",
+        "--data-bits",
+        "8",
+        "--parity",
+        "even",
+        "--stop-bits",
+        "2",
+        "--config-only"
+    ])
+    .is_ok());
+    assert!(parse(&["xrdap", "uart", "--baud", "50"]).is_err());
+    assert!(parse(&["xrdap", "uart", "--data-bits", "9"]).is_err());
+    assert!(parse(&["xrdap", "uart", "--parity", "bogus"]).is_err());
+    assert!(parse(&["xrdap", "uart", "--stop-bits", "3"]).is_err());
 }
 
 /// 只在要用的命令加载 --elf；info、halt 这些命令不看 ELF。
@@ -470,4 +492,144 @@ fn share_openocd_answers_dap_info_until_stopped() {
     while !next().contains("已连接") {}
     stop.store(true, Ordering::SeqCst);
     server.join().unwrap().unwrap();
+}
+
+#[test]
+fn diag_prints_local_and_remote_stats() {
+    xrdap::lang::set_chinese(true);
+    let (sim, host) = sim();
+    sim.set_diag(xrdap::DiagInfo {
+        flags: xrdap::raw::control::DIAG_FLAG_WIFI_CONNECTED,
+        free_heap: 150_000,
+        min_free_heap: 120_000,
+        uptime_ms: 5_432,
+        radio_tx: 11,
+        radio_rx: 22,
+        radio_err: 3,
+        uart_tx_bytes: 4096,
+        uart_rx_bytes: 8192,
+        uart_tx_drop: 4,
+        uart_rx_drop: 5,
+        uart_retries: 6,
+    });
+    let out = xrdap(&host, &["diag"]).unwrap();
+    assert!(out.contains("堆：空闲 150000 B，最低 120000 B"), "{out}");
+    assert!(out.contains("射频：发 11，收 22，错 3"), "{out}");
+    assert!(
+        out.contains("串口：发 4096 B，收 8192 B，发丢 4 B，收丢 5 B，重传 6"),
+        "{out}"
+    );
+
+    // --remote 经 0x30 转发查远端探针诊断
+    sim.set_remote_diag(Some(xrdap::DiagInfo {
+        flags: xrdap::raw::control::DIAG_FLAG_RADIO_RUNNING
+            | xrdap::raw::control::DIAG_FLAG_UART_REMOTE,
+        free_heap: 33_333,
+        min_free_heap: 22_222,
+        uptime_ms: 1_234,
+        radio_tx: 99,
+        radio_rx: 88,
+        radio_err: 1,
+        uart_tx_bytes: 512,
+        uart_rx_bytes: 1024,
+        uart_tx_drop: 0,
+        uart_rx_drop: 0,
+        uart_retries: 2,
+    }));
+    let remote_out = xrdap(&host, &["diag", "--remote"]).unwrap();
+    assert!(remote_out.contains("经 0x30 转发远端"), "{remote_out}");
+    assert!(
+        remote_out.contains("堆：空闲 33333 B，最低 22222 B"),
+        "{remote_out}"
+    );
+    assert!(
+        remote_out.contains("射频：发 99，收 88，错 1"),
+        "{remote_out}"
+    );
+}
+
+#[test]
+fn uart_config_only_and_tcp_bridge_loopback() {
+    use std::io::Cursor;
+    use xrdap_tool::cli::{cmd_uart_with_input, Cmd};
+
+    xrdap::lang::set_chinese(true);
+    let (sim, host) = sim();
+
+    // 1. --config-only 查询默认配置
+    let q = xrdap(&host, &["uart", "--config-only"]).unwrap();
+    assert!(q.contains("115200 8N1"), "{q}");
+
+    // 2. --config-only 下发全量配置
+    let s = xrdap(
+        &host,
+        &[
+            "uart",
+            "--baud",
+            "921600",
+            "--data-bits",
+            "8",
+            "--parity",
+            "even",
+            "--stop-bits",
+            "2",
+            "--config-only",
+        ],
+    )
+    .unwrap();
+    assert!(s.contains("921600 8E2"), "{s}");
+    assert_eq!(sim.uart_config().baud, 921_600);
+    assert_eq!(sim.uart_config().parity, xrdap::UartParity::Even);
+    assert_eq!(sim.uart_config().stop_bits, xrdap::UartStopBits::Two);
+
+    // 3. 只改 --baud 时保留已有校验/停止位
+    let s2 = xrdap(&host, &["uart", "--baud", "460800", "--config-only"]).unwrap();
+    assert!(s2.contains("460800 8E2"), "{s2}");
+    assert_eq!(sim.uart_config().baud, 460_800);
+    assert_eq!(sim.uart_config().parity, xrdap::UartParity::Even);
+
+    // 4. 同时下发 0x41 波特率并直连 Raw TCP 串口字节流（stdout 只含原始串口字节，状态信息走 stderr）
+    let uart_addr = sim.serve_uart_tcp(b"BOOT\n".to_vec()).to_string();
+    let cli = Cli::try_parse_from([
+        "xrdap", "uart", "-p", &host, "--addr", &uart_addr, "--baud", "230400",
+    ])
+    .unwrap();
+    let Cmd::Uart { opts } = cli.cmd.unwrap() else {
+        panic!("expected Cmd::Uart");
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        flag.store(true, Ordering::SeqCst);
+    });
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    cmd_uart_with_input(
+        &opts,
+        Cursor::new(b"ping-from-host\n".to_vec()),
+        &mut out,
+        &mut err,
+        &stop,
+    )
+    .unwrap();
+    stopper.join().unwrap();
+
+    assert_eq!(sim.uart_config().baud, 230_400);
+    assert_eq!(out, b"BOOT\nping-from-host\n");
+    let err_text = String::from_utf8(err).unwrap();
+    assert!(err_text.contains("230400 8E2"), "{err_text}");
+    assert!(err_text.contains("已连接无线串口 TCP"), "{err_text}");
+    assert!(err_text.contains("已停止"), "{err_text}");
+
+    // 5. 初始查询失败时不应用默认值覆盖探针现有参数
+    let prev_cfg = sim.uart_config();
+    let req_before = sim.control_requests().len();
+    assert!(xrdap(
+        &host,
+        &["uart", "--baud", "115200", "--remote", "--config-only"]
+    )
+    .is_err());
+    assert_eq!(sim.uart_config(), prev_cfg);
+    assert_eq!(sim.control_requests().len(), req_before + 1);
 }

@@ -848,3 +848,146 @@ fn sampler_checks_item_limit_and_spreads_phases() {
     let s = Sampler::start(&mut probe, two, 1000, false).unwrap();
     assert_ne!(s.items()[0].phase, s.items()[1].phase);
 }
+
+/// 控制口 `kOpDiag (0x40)` 和 `Radio::Op::kForward (0x30)`：本地、TCP 3241 与远端转发均字节对齐。
+#[test]
+fn diag_over_link_tcp_and_radio_forward() {
+    xrdap::lang::set_chinese(true);
+    use xrdap::raw::control::{
+        DiagInfo, DIAG_FLAG_RADIO_RUNNING, DIAG_FLAG_UART_REMOTE, DIAG_FLAG_WIFI_CONNECTED,
+        OP_RADIO_FORWARD, RADIO_STATUS_NOT_PAIRED, RADIO_STATUS_TIMEOUT,
+    };
+    use xrdap::raw::transport::tcp::TcpTransport;
+
+    let sim = Sim::new();
+    let local_diag = DiagInfo {
+        flags: DIAG_FLAG_WIFI_CONNECTED | DIAG_FLAG_RADIO_RUNNING,
+        free_heap: 204_800,
+        min_free_heap: 163_840,
+        uptime_ms: 42_500,
+        radio_tx: 1200,
+        radio_rx: 1190,
+        radio_err: 3,
+        uart_tx_bytes: 65_536,
+        uart_rx_bytes: 32_768,
+        uart_tx_drop: 1,
+        uart_rx_drop: 2,
+        uart_retries: 7,
+    };
+    sim.set_diag(local_diag);
+
+    // 经直连传输（模拟 USB EP0 Control）
+    let mut link_probe = Probe::new(Box::new(sim.link()), TIMEOUT);
+    assert_eq!(link_probe.diag().unwrap(), local_diag);
+
+    // 经 TCP 3241 Control（帧类型 3/4）
+    let tcp_addr = sim.serve_tcp();
+    let mut tcp_probe = Probe::new(
+        Box::new(TcpTransport::connect(&tcp_addr.to_string(), TIMEOUT).unwrap()),
+        TIMEOUT,
+    );
+    assert_eq!(tcp_probe.diag().unwrap(), local_diag);
+
+    // 远端未配对 -> 0x30 status 4
+    assert!(matches!(
+        tcp_probe.remote_diag(),
+        Err(xrdap::Error::Status {
+            cmd: OP_RADIO_FORWARD,
+            status: RADIO_STATUS_NOT_PAIRED,
+            ..
+        })
+    ));
+
+    // 远端无应答超时 -> 0x30 status 1
+    sim.set_remote_timeout();
+    assert!(matches!(
+        tcp_probe.remote_diag(),
+        Err(xrdap::Error::Status {
+            cmd: OP_RADIO_FORWARD,
+            status: RADIO_STATUS_TIMEOUT,
+            ..
+        })
+    ));
+
+    // 远端已配对 -> 原样返回远端 0x40 应答
+    let remote_diag = DiagInfo {
+        flags: DIAG_FLAG_RADIO_RUNNING | DIAG_FLAG_UART_REMOTE,
+        free_heap: 12_345,
+        min_free_heap: 10_000,
+        uptime_ms: 9_876,
+        radio_tx: 50,
+        radio_rx: 49,
+        radio_err: 0,
+        uart_tx_bytes: 1024,
+        uart_rx_bytes: 2048,
+        uart_tx_drop: 0,
+        uart_rx_drop: 0,
+        uart_retries: 1,
+    };
+    sim.set_remote_diag(Some(remote_diag));
+    assert_eq!(tcp_probe.remote_diag().unwrap(), remote_diag);
+    assert_eq!(link_probe.remote_diag().unwrap(), remote_diag);
+
+    // 无控制口的旧固件（清掉 bit5）不发控制帧并报错
+    sim.set_features(0x1F);
+    assert!(link_probe.diag().is_err());
+}
+
+/// 控制口 `kOpUartConfig (0x41)`：经直连、TCP 3241 与无线转发查询和设置 UART 参数。
+#[test]
+fn uart_config_over_link_tcp_and_remote() {
+    xrdap::lang::set_chinese(true);
+    use xrdap::raw::control::{
+        UartConfig, UartParity, UartStopBits, UART_FLAG_ACTIVE, UART_FLAG_REMOTE, UART_LINE_DTR,
+    };
+    use xrdap::raw::transport::tcp::TcpTransport;
+
+    let sim = Sim::new();
+    let tcp_addr = sim.serve_tcp();
+    let mut tcp_probe = Probe::new(
+        Box::new(TcpTransport::connect(&tcp_addr.to_string(), TIMEOUT).unwrap()),
+        TIMEOUT,
+    );
+
+    let initial = tcp_probe.uart_config().unwrap();
+    assert_eq!(initial.config, UartConfig::default());
+    assert!(initial.active());
+
+    let want = UartConfig {
+        baud: 921_600,
+        data_bits: 8,
+        parity: UartParity::Even,
+        stop_bits: UartStopBits::Two,
+        line_state: UART_LINE_DTR,
+    };
+    let applied = tcp_probe.set_uart_config(&want).unwrap();
+    assert_eq!(applied.config, want);
+    assert_eq!(applied.flags, UART_FLAG_ACTIVE);
+    assert_eq!(sim.uart_config(), want);
+
+    // 另一条链路（直连）读到同样的参数
+    let mut link_probe = Probe::new(Box::new(sim.link()), TIMEOUT);
+    assert_eq!(link_probe.uart_config().unwrap().config, want);
+
+    // 非法波特率在本地拒绝，不发控制请求
+    let before = sim.control_requests().len();
+    assert!(matches!(
+        link_probe.set_uart_config(&UartConfig { baud: 100, ..want }),
+        Err(xrdap::Error::Usage(_))
+    ));
+    assert_eq!(sim.control_requests().len(), before);
+
+    // 经无线转发设置远端 UART 参数
+    sim.set_remote_diag(Some(xrdap::DiagInfo::default()));
+    let remote_cfg = UartConfig {
+        baud: 2_000_000,
+        data_bits: 7,
+        parity: UartParity::Odd,
+        stop_bits: UartStopBits::One,
+        line_state: 0,
+    };
+    let r = link_probe.set_remote_uart_config(&remote_cfg).unwrap();
+    assert_eq!(r.config, remote_cfg);
+    assert_eq!(r.flags, UART_FLAG_ACTIVE | UART_FLAG_REMOTE);
+    assert_eq!(link_probe.remote_uart_config().unwrap().config, remote_cfg);
+}
