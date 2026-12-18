@@ -4,6 +4,7 @@ mod connection;
 mod controls;
 mod elf_vars;
 mod plot_panel;
+mod radio;
 mod watches;
 mod wifi;
 

@@ -200,6 +200,7 @@ impl App {
             if self.share.is_none() {
                 ui.separator();
                 self.ui_wifi(ui);
+                self.ui_radio(ui);
             }
         }
     }

@@ -16,6 +16,23 @@ use crate::lang::tr;
 use crate::raw::vendor::hex;
 use crate::{trf, Error, Result};
 
+/// 控制口操作码：读取 RadioLink 设置（`Radio::Op::kSettings`）。
+pub const OP_RADIO_SETTINGS: u8 = 0x13;
+/// 控制口操作码：忘掉当前槽位配对（`Radio::Op::kUnpair`）。
+pub const OP_RADIO_UNPAIR: u8 = 0x16;
+/// 控制口操作码：开始配对（`Radio::Op::kPair`，多槽探针可附带目标槽位）。
+pub const OP_RADIO_PAIR: u8 = 0x20;
+/// 控制口操作码：查询多槽配对摘要或单槽详情（`Radio::Op::kPeers`）。
+pub const OP_RADIO_PEERS: u8 = 0x21;
+/// 控制口操作码：切换当前活动配对槽位（`Radio::Op::kSelectSlot`）。
+pub const OP_RADIO_SELECT_SLOT: u8 = 0x22;
+/// 控制口操作码：设置或清空配对槽位别名（`Radio::Op::kSetAlias`）。
+pub const OP_RADIO_SET_ALIAS: u8 = 0x23;
+/// 控制口操作码：清除指定配对槽位或全部槽位（`Radio::Op::kClearSlot`）。
+pub const OP_RADIO_CLEAR_SLOT: u8 = 0x24;
+/// 控制口操作码：对所有已配对槽位执行无破坏性在线与 RSSI 扫描（`Radio::Op::kScanPeers`）。
+pub const OP_RADIO_SCAN_PEERS: u8 = 0x25;
+
 /// 控制口操作码：经无线链路转发一个控制请求到远端探针（`Radio::Op::kForward`）。
 ///
 /// Control port op: forward a control request over the radio link to the peer (`Radio::Op::kForward`).
@@ -698,6 +715,377 @@ pub fn check_forwarded(resp: &[u8]) -> Result<&[u8]> {
     Ok(resp)
 }
 
+// ------------------------------------------------------------------ Radio 1-to-N (0x13..0x25)
+
+/// 1 对多最大配对槽位数（仅 RMLINK-S3 支持）。
+pub const RADIO_MAX_SLOTS: u8 = 8;
+/// 对端别名上限（字节，UTF-8）。
+pub const RADIO_ALIAS_MAX: usize = 16;
+/// 未测或未知的 RSSI 编码哨兵值。
+pub const RADIO_RSSI_UNKNOWN: i8 = -128;
+
+/// `kSettings (0x13)` 应答长度。
+pub const RADIO_SETTINGS_RESPONSE_SIZE: usize = 24;
+/// `kPeers (0x21)` 摘要 / `kScanPeers (0x25)` 应答长度。
+pub const RADIO_PEER_SUMMARY_SIZE: usize = 14;
+/// `kPeers <slot> (0x21)` 单槽详情应答长度。
+pub const RADIO_PEER_SLOT_SIZE: usize = 39;
+
+/// 探针持久保存的角色模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum RadioRoleSetting {
+    #[default]
+    Auto = 0,
+    Local = 1,
+    Host = 2,
+    Remote = 3,
+}
+
+impl RadioRoleSetting {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Auto),
+            1 => Some(Self::Local),
+            2 => Some(Self::Host),
+            3 => Some(Self::Remote),
+            _ => None,
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Local => "LOCAL",
+            Self::Host => "HOST",
+            Self::Remote => "REMOTE",
+        }
+    }
+}
+
+/// 探针当前实际运行的无线角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum RadioRole {
+    #[default]
+    Local = 0,
+    Host = 1,
+    Remote = 2,
+}
+
+impl RadioRole {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Local),
+            1 => Some(Self::Host),
+            2 => Some(Self::Remote),
+            _ => None,
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Local => tr("local", "本地"),
+            Self::Host => tr("host", "主机"),
+            Self::Remote => tr("remote", "远端"),
+        }
+    }
+}
+
+/// 无线配对状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum RadioPairState {
+    #[default]
+    Idle = 0,
+    Running = 1,
+    Done = 2,
+    Failed = 3,
+}
+
+impl RadioPairState {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Idle),
+            1 => Some(Self::Running),
+            2 => Some(Self::Done),
+            3 => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Idle => tr("idle", "空闲"),
+            Self::Running => tr("pairing", "配对中"),
+            Self::Done => tr("paired", "已完成"),
+            Self::Failed => tr("failed", "失败"),
+        }
+    }
+}
+
+/// `0x13` 无线设置与状态快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadioSettings {
+    pub role_setting: RadioRoleSetting,
+    pub rate: u8,
+    pub paired: bool,
+    pub safe_mode: bool,
+    pub role: RadioRole,
+    pub pair_state: RadioPairState,
+    pub link_id: u32,
+    pub peer_uid: [u8; 12],
+}
+
+/// `0x21` / `0x25` 8 槽摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadioPeerSummary {
+    pub slot_count: u8,
+    pub active_slot: u8,
+    pub valid_mask: u8,
+    pub online_mask: u8,
+    pub rssi: [Option<i8>; 8],
+}
+
+/// `0x21 <slot>` 单个槽位详情。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadioPeerSlot {
+    pub slot: u8,
+    pub valid: bool,
+    pub active: bool,
+    pub online: bool,
+    pub rssi: Option<i8>,
+    pub link_id: u32,
+    pub peer_uid: [u8; 12],
+    pub alias: String,
+}
+
+impl RadioPeerSlot {
+    /// 前 6 字节 MAC（12 位大写十六进制），与探针序列号前缀一致。
+    pub fn short_uid(&self) -> String {
+        if !self.valid {
+            return "-".into();
+        }
+        format!(
+            "{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+            self.peer_uid[0],
+            self.peer_uid[1],
+            self.peer_uid[2],
+            self.peer_uid[3],
+            self.peer_uid[4],
+            self.peer_uid[5]
+        )
+    }
+
+    /// 优先返回别名；未设置别名时回退到 MAC 短号。
+    pub fn display_name(&self) -> String {
+        if !self.alias.is_empty() {
+            self.alias.clone()
+        } else {
+            self.short_uid()
+        }
+    }
+}
+
+fn check_radio_reply(op: u8, resp: &[u8]) -> Result<()> {
+    if resp.len() < 2 || resp[0] != op {
+        return Err(Error::protocol(trf!(
+            "Radio control response (0x{op:02X}) is malformed: {}",
+            "无线控制应答（0x{op:02X}）格式不对：{}",
+            hex(resp)
+        )));
+    }
+    if resp[1] != STATUS_OK {
+        return Err(Error::Status {
+            cmd: op,
+            status: resp[1],
+            text: radio_status_text(resp[1]),
+        });
+    }
+    Ok(())
+}
+
+fn check_slot(slot: u8) -> Result<()> {
+    if slot >= RADIO_MAX_SLOTS {
+        return Err(Error::usage(trf!(
+            "Peer slot {slot} is out of range (expected 0..{})",
+            "配对槽位 {slot} 超出范围（应为 0..{}）",
+            RADIO_MAX_SLOTS - 1
+        )));
+    }
+    Ok(())
+}
+
+pub fn radio_settings_request() -> Vec<u8> {
+    vec![OP_RADIO_SETTINGS]
+}
+
+pub fn radio_peers_summary_request() -> Vec<u8> {
+    vec![OP_RADIO_PEERS]
+}
+
+pub fn radio_peer_slot_request(slot: u8) -> Result<Vec<u8>> {
+    check_slot(slot)?;
+    Ok(vec![OP_RADIO_PEERS, slot])
+}
+
+pub fn radio_select_slot_request(slot: u8) -> Result<Vec<u8>> {
+    check_slot(slot)?;
+    Ok(vec![OP_RADIO_SELECT_SLOT, slot])
+}
+
+pub fn radio_set_alias_request(slot: u8, alias: &str) -> Result<Vec<u8>> {
+    check_slot(slot)?;
+    let bytes = alias.as_bytes();
+    if bytes.len() > RADIO_ALIAS_MAX {
+        return Err(Error::usage(trf!(
+            "Alias is too long ({} bytes, max {RADIO_ALIAS_MAX})",
+            "别名太长（{} 字节，最多 {RADIO_ALIAS_MAX}）",
+            bytes.len()
+        )));
+    }
+    if bytes.contains(&0) {
+        return Err(Error::usage(tr(
+            "Alias cannot contain NUL bytes",
+            "别名不能包含 NUL 字节",
+        )));
+    }
+    let mut req = Vec::with_capacity(2 + bytes.len());
+    req.push(OP_RADIO_SET_ALIAS);
+    req.push(slot);
+    req.extend_from_slice(bytes);
+    Ok(req)
+}
+
+pub fn radio_clear_slot_request(slot: Option<u8>) -> Vec<u8> {
+    match slot {
+        Some(s) => vec![OP_RADIO_CLEAR_SLOT, s],
+        None => vec![OP_RADIO_CLEAR_SLOT, 0xFF],
+    }
+}
+
+pub fn radio_scan_peers_request(mask: Option<u8>) -> Vec<u8> {
+    match mask {
+        Some(m) => vec![OP_RADIO_SCAN_PEERS, m],
+        None => vec![OP_RADIO_SCAN_PEERS],
+    }
+}
+
+pub fn radio_pair_request(slot: Option<u8>) -> Result<Vec<u8>> {
+    match slot {
+        Some(s) => {
+            check_slot(s)?;
+            Ok(vec![OP_RADIO_PAIR, s])
+        }
+        None => Ok(vec![OP_RADIO_PAIR]),
+    }
+}
+
+pub fn radio_unpair_request() -> Vec<u8> {
+    vec![OP_RADIO_UNPAIR]
+}
+
+pub fn parse_radio_settings(resp: &[u8]) -> Result<RadioSettings> {
+    check_radio_reply(OP_RADIO_SETTINGS, resp)?;
+    if resp.len() < RADIO_SETTINGS_RESPONSE_SIZE {
+        return Err(Error::protocol(trf!(
+            "Radio settings response (0x13) is too short ({} bytes, expected {RADIO_SETTINGS_RESPONSE_SIZE})",
+            "无线设置应答（0x13）太短（{} 字节，需要 {RADIO_SETTINGS_RESPONSE_SIZE}）",
+            resp.len()
+        )));
+    }
+    let role_setting = RadioRoleSetting::from_u8(resp[2]).ok_or_else(|| {
+        Error::protocol(trf!("Unknown role setting {}", "未知角色设置 {}", resp[2]))
+    })?;
+    let role = RadioRole::from_u8(resp[6]).ok_or_else(|| {
+        Error::protocol(trf!("Unknown current role {}", "未知当前角色 {}", resp[6]))
+    })?;
+    let pair_state = RadioPairState::from_u8(resp[7]).ok_or_else(|| {
+        Error::protocol(trf!("Unknown pair state {}", "未知配对状态 {}", resp[7]))
+    })?;
+    let mut peer_uid = [0u8; 12];
+    peer_uid.copy_from_slice(&resp[12..24]);
+    Ok(RadioSettings {
+        role_setting,
+        rate: resp[3],
+        paired: resp[4] != 0,
+        safe_mode: resp[5] != 0,
+        role,
+        pair_state,
+        link_id: le_u32(resp, 8),
+        peer_uid,
+    })
+}
+
+pub fn parse_radio_peer_summary(op: u8, resp: &[u8]) -> Result<RadioPeerSummary> {
+    check_radio_reply(op, resp)?;
+    if resp.len() < RADIO_PEER_SUMMARY_SIZE {
+        return Err(Error::protocol(trf!(
+            "Radio peer summary (0x{op:02X}) is too short ({} bytes, expected {RADIO_PEER_SUMMARY_SIZE})",
+            "无线槽位摘要（0x{op:02X}）太短（{} 字节，需要 {RADIO_PEER_SUMMARY_SIZE}）",
+            resp.len()
+        )));
+    }
+    let mut rssi = [None; 8];
+    for (i, dst) in rssi.iter_mut().enumerate() {
+        let raw = resp[6 + i] as i8;
+        if raw != RADIO_RSSI_UNKNOWN {
+            *dst = Some(raw);
+        }
+    }
+    Ok(RadioPeerSummary {
+        slot_count: resp[2],
+        active_slot: resp[3],
+        valid_mask: resp[4],
+        online_mask: resp[5],
+        rssi,
+    })
+}
+
+pub fn parse_radio_peer_slot(resp: &[u8]) -> Result<RadioPeerSlot> {
+    check_radio_reply(OP_RADIO_PEERS, resp)?;
+    if resp.len() < RADIO_PEER_SLOT_SIZE {
+        return Err(Error::protocol(trf!(
+            "Radio peer slot (0x21) is too short ({} bytes, expected {RADIO_PEER_SLOT_SIZE})",
+            "无线单槽详情（0x21）太短（{} 字节，需要 {RADIO_PEER_SLOT_SIZE}）",
+            resp.len()
+        )));
+    }
+    let raw_rssi = resp[6] as i8;
+    let rssi = (raw_rssi != RADIO_RSSI_UNKNOWN).then_some(raw_rssi);
+    let mut peer_uid = [0u8; 12];
+    peer_uid.copy_from_slice(&resp[11..23]);
+    let alias_raw = &resp[23..39];
+    let alias_end = alias_raw.iter().position(|&b| b == 0).unwrap_or(alias_raw.len());
+    let alias = String::from_utf8_lossy(&alias_raw[..alias_end]).into_owned();
+    Ok(RadioPeerSlot {
+        slot: resp[2],
+        valid: resp[3] != 0,
+        active: resp[4] != 0,
+        online: resp[5] != 0,
+        rssi,
+        link_id: le_u32(resp, 7),
+        peer_uid,
+        alias,
+    })
+}
+
+pub fn parse_radio_select_slot(resp: &[u8]) -> Result<(u8, bool)> {
+    check_radio_reply(OP_RADIO_SELECT_SLOT, resp)?;
+    if resp.len() < 4 {
+        return Err(Error::protocol(trf!(
+            "Radio select response (0x22) is malformed: {}",
+            "切槽应答（0x22）格式不对：{}",
+            hex(resp)
+        )));
+    }
+    Ok((resp[2], resp[3] != 0))
+}
+
+pub fn parse_radio_simple_ack(op: u8, resp: &[u8]) -> Result<()> {
+    check_radio_reply(op, resp)
+}
+
 /// 控制口通用状态码说明。
 ///
 /// Human-readable text for generic control port status codes.
@@ -942,5 +1330,73 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn radio_settings_and_peers_encode_decode() {
+        assert_eq!(radio_settings_request(), [OP_RADIO_SETTINGS]);
+        assert_eq!(radio_pair_request(None).unwrap(), [OP_RADIO_PAIR]);
+        assert_eq!(radio_pair_request(Some(3)).unwrap(), [OP_RADIO_PAIR, 3]);
+        assert!(radio_pair_request(Some(8)).is_err());
+
+        let mut s_raw = [0u8; RADIO_SETTINGS_RESPONSE_SIZE];
+        s_raw[0] = OP_RADIO_SETTINGS;
+        s_raw[1] = STATUS_OK;
+        s_raw[2] = 0; // AUTO
+        s_raw[3] = 0; // HIGH
+        s_raw[4] = 1; // paired
+        s_raw[5] = 0; // safe_mode
+        s_raw[6] = 1; // HOST
+        s_raw[7] = 2; // DONE
+        s_raw[8..12].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        s_raw[12..24].copy_from_slice(&[0xE0, 0x72, 0xA1, 0xC0, 0x7E, 0x44, 1, 2, 3, 4, 5, 6]);
+        let st = parse_radio_settings(&s_raw).unwrap();
+        assert_eq!(st.role_setting, RadioRoleSetting::Auto);
+        assert_eq!(st.role, RadioRole::Host);
+        assert_eq!(st.pair_state, RadioPairState::Done);
+        assert!(st.paired);
+        assert_eq!(st.link_id, 0x1234_5678);
+
+        let mut sum_raw = [0u8; RADIO_PEER_SUMMARY_SIZE];
+        sum_raw[0] = OP_RADIO_SCAN_PEERS;
+        sum_raw[1] = STATUS_OK;
+        sum_raw[2] = 8;
+        sum_raw[3] = 2;
+        sum_raw[4] = 0b0010_0101;
+        sum_raw[5] = 0b0000_0100;
+        sum_raw[6..14].fill(RADIO_RSSI_UNKNOWN as u8);
+        sum_raw[6 + 2] = (-43i8) as u8;
+        let sum = parse_radio_peer_summary(OP_RADIO_SCAN_PEERS, &sum_raw).unwrap();
+        assert_eq!(sum.slot_count, 8);
+        assert_eq!(sum.active_slot, 2);
+        assert_eq!(sum.rssi[2], Some(-43));
+        assert_eq!(sum.rssi[0], None);
+
+        let mut slot_raw = [0u8; RADIO_PEER_SLOT_SIZE];
+        slot_raw[0] = OP_RADIO_PEERS;
+        slot_raw[1] = STATUS_OK;
+        slot_raw[2] = 2;
+        slot_raw[3] = 1;
+        slot_raw[4] = 1;
+        slot_raw[5] = 1;
+        slot_raw[6] = (-43i8) as u8;
+        slot_raw[7..11].copy_from_slice(&0xABCD_0001u32.to_le_bytes());
+        slot_raw[11..23].copy_from_slice(&[0xE0, 0x72, 0xA1, 0xC0, 0x7E, 0x44, 0, 0, 0, 0, 0, 0]);
+        slot_raw[23..30].copy_from_slice(b"stm32g4");
+        let slot = parse_radio_peer_slot(&slot_raw).unwrap();
+        assert!(slot.valid && slot.active && slot.online);
+        assert_eq!(slot.rssi, Some(-43));
+        assert_eq!(slot.alias, "stm32g4");
+        assert_eq!(slot.short_uid(), "E072A1C07E44");
+        assert_eq!(slot.display_name(), "stm32g4");
+
+        let alias_req = radio_set_alias_request(2, "motor-a").unwrap();
+        assert_eq!(&alias_req[..2], &[OP_RADIO_SET_ALIAS, 2]);
+        assert_eq!(&alias_req[2..], b"motor-a");
+        assert!(radio_set_alias_request(2, "12345678901234567").is_err());
+        assert!(radio_set_alias_request(2, "bad\0alias").is_err());
+
+        assert_eq!(radio_select_slot_request(5).unwrap(), [OP_RADIO_SELECT_SLOT, 5]);
+        assert_eq!(radio_clear_slot_request(None), [OP_RADIO_CLEAR_SLOT, 0xFF]);
     }
 }

@@ -4,6 +4,7 @@
 mod connect;
 mod memory;
 mod probe;
+mod radio;
 mod share;
 mod text;
 mod uart;
@@ -355,6 +356,20 @@ pub enum Cmd {
 
     #[command(
         about = tr(
+            "Manage RMLINK-S3 1-to-N wireless peer slots (status, scan, select, alias, pair, clear)",
+            "管理 RMLINK-S3 一对多无线配对槽位（状态、扫描、切槽、别名、配对、清除）",
+        ),
+        help_template = template(),
+        disable_help_flag = true,
+        next_help_heading = options()
+    )]
+    Radio {
+        #[command(subcommand)]
+        op: radio::RadioCmd,
+    },
+
+    #[command(
+        about = tr(
             "Share the probe with other debug tools (Keil, pyOCD, probe-rs, OpenOCD); Ctrl-C stops",
             "把探针共享给别的调试工具（Keil、pyOCD、probe-rs、OpenOCD），按 Ctrl-C 停止",
         ),
@@ -544,6 +559,10 @@ pub fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write, stop: &AtomicBool
                 &op;
             let mut p = open_probe(probe, err)?;
             probe::cmd_wifi(&mut p, &op, &mut std::io::stdin().lock(), out)
+        }
+        Cmd::Radio { op } => {
+            let mut p = open_probe(op.probe_opts(), err)?;
+            radio::cmd_radio(&mut p, &op, out)
         }
         Cmd::Share {
             probe,

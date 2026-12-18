@@ -21,7 +21,7 @@ use super::panels::{ElfLoaded, SavedWatch};
 use super::plot::PlotView;
 use super::theme::{self, Choice};
 use super::window_frame;
-use super::worker::{self, Cmd, CoreCmd, Event, Op};
+use super::worker::{self, Cmd, CoreCmd, Event, Op, RadioPanelData};
 
 const LOG_LINES: usize = 300;
 /// 顶栏左右、上下的内边距。
@@ -58,6 +58,9 @@ pub struct App {
     pub(super) wifi_ssid: String,
     pub(super) wifi_password: String,
     pub(super) wifi_busy: bool,
+    pub(super) radio: Option<Result<RadioPanelData, String>>,
+    pub(super) radio_busy: bool,
+    pub(super) radio_aliases: [String; 8],
 
     pub(super) elf_path: String,
     /// 后台正在读的 ELF；读完前不能开始采样
@@ -157,6 +160,9 @@ impl App {
             wifi_ssid: String::new(),
             wifi_password: String::new(),
             wifi_busy: false,
+            radio: None,
+            radio_busy: false,
+            radio_aliases: Default::default(),
             elf_path: get("xrdap.elf").unwrap_or_default(),
             elf_loading: None,
             restore: Vec::new(),
@@ -330,6 +336,17 @@ impl App {
                 self.wifi_busy = false;
                 self.wifi = Some(status);
             }
+            Event::RadioPeers(res) => {
+                self.radio_busy = false;
+                if let Ok(ref data) = res {
+                    for slot in &data.slots {
+                        if let Some(dst) = self.radio_aliases.get_mut(usize::from(slot.slot)) {
+                            *dst = slot.alias.clone();
+                        }
+                    }
+                }
+                self.radio = Some(res);
+            }
             Event::WifiApplied { cleared } => {
                 self.wifi_busy = false;
                 self.log(if cleared {
@@ -348,6 +365,9 @@ impl App {
             }
             Event::Disconnected => {
                 self.wifi = None;
+                self.radio = None;
+                self.radio_busy = false;
+                self.radio_aliases = Default::default();
                 self.core = None;
                 self.core_info.clear();
                 self.connected = false;
@@ -362,6 +382,7 @@ impl App {
                     }
                     Op::Share => self.share_busy = false,
                     Op::Wifi => self.wifi_busy = false,
+                    Op::Radio => self.radio_busy = false,
                     Op::Sample => self.starting = false,
                     Op::Read => {}
                 }

@@ -64,6 +64,9 @@ pub mod uart;
 pub mod watch;
 
 pub use error::{Error, Result};
-pub use raw::control::{DiagInfo, UartConfig, UartConfigReply, UartParity, UartStopBits};
+pub use raw::control::{
+    DiagInfo, RadioPairState, RadioPeerSlot, RadioPeerSummary, RadioRole, RadioRoleSetting,
+    RadioSettings, UartConfig, UartConfigReply, UartParity, UartStopBits,
+};
 pub use raw::vendor::wifi::WifiStatus;
 pub use raw::vendor::{item_status_text, Item, ItemResult};

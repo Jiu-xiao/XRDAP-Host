@@ -13,8 +13,10 @@ use xrdap::open::{self, OpenOptions};
 use xrdap::share::{Event as ShareEvent, Protocol, Share};
 use xrdap::trf;
 use xrdap::watch::{HostFrame, Sampler, Stats, Var};
-use xrdap::WifiStatus;
-use xrdap::{item_status_text, Item, ItemResult};
+use xrdap::{
+    item_status_text, Item, ItemResult, RadioPairState, RadioPeerSlot, RadioPeerSummary,
+    RadioSettings, WifiStatus,
+};
 
 /// 共享为 USB DAP 时的监听地址：只给本机用
 pub const SHARE_LISTEN: &str = "127.0.0.1:3240";
@@ -48,6 +50,19 @@ pub enum Cmd {
     WifiStatus,
     /// 保存或清除热点参数；成功后探针约 0.5 秒重启，连接随之断开
     WifiApply(WifiChange),
+    RadioRefresh,
+    RadioScan,
+    RadioSelect(u8),
+    RadioSetAlias(u8, String),
+    RadioClear(Option<u8>),
+    RadioPair(Option<u8>),
+}
+
+#[derive(Debug, Clone)]
+pub struct RadioPanelData {
+    pub settings: RadioSettings,
+    pub summary: RadioPeerSummary,
+    pub slots: Vec<RadioPeerSlot>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +86,7 @@ pub enum Op {
     Sample,
     Share,
     Wifi,
+    Radio,
 }
 
 pub enum Event {
@@ -119,6 +135,7 @@ pub enum Event {
     WifiApplied {
         cleared: bool,
     },
+    RadioPeers(Result<RadioPanelData, String>),
 }
 
 fn failed(op: Op, msg: impl Into<String>) -> Event {
@@ -188,6 +205,18 @@ fn core_cmd(probe: &mut Probe, cmd: CoreCmd) -> Event {
 
 fn wifi_status(probe: &mut Probe) -> Event {
     Event::WifiStatus(probe.wifi_status().map_err(|e| e.to_string()))
+}
+
+fn query_radio_peers(probe: &mut Probe) -> Event {
+    let res = match probe.radio_peers() {
+        Ok((settings, summary, slots)) => Ok(RadioPanelData {
+            settings,
+            summary,
+            slots,
+        }),
+        Err(e) => Err(e.to_string()),
+    };
+    Event::RadioPeers(res)
 }
 
 /// 保存或清除热点参数；成功时返回 true，探针随后重启。
@@ -304,6 +333,12 @@ pub fn run(
                             status: Err(msg.into()),
                         },
                         Cmd::WifiStatus | Cmd::WifiApply(_) => failed(Op::Wifi, msg),
+                        Cmd::RadioRefresh
+                        | Cmd::RadioScan
+                        | Cmd::RadioSelect(_)
+                        | Cmd::RadioSetAlias(..)
+                        | Cmd::RadioClear(_)
+                        | Cmd::RadioPair(_) => failed(Op::Radio, msg),
                         Cmd::Start { .. } => failed(Op::Sample, msg),
                         _ => failed(Op::Read, msg),
                     });
@@ -359,6 +394,7 @@ pub fn run(
                         }
                         send(poll_core(&mut p));
                         send(wifi_status(&mut p));
+                        send(query_radio_peers(&mut p));
                         probe = Some(p);
                     }
                     Err(e) => send(failed(Op::Connect, e)),
@@ -407,6 +443,80 @@ pub fn run(
                 }
                 None => send(failed(Op::Wifi, not_connected())),
             },
+            Cmd::RadioRefresh => match probe.as_mut() {
+                Some(p) => send(query_radio_peers(p)),
+                None => send(Event::RadioPeers(Err(not_connected().into()))),
+            },
+            Cmd::RadioScan => match probe.as_mut() {
+                Some(p) => match p.radio_scan_peers(None) {
+                    Ok(_) => send(query_radio_peers(p)),
+                    Err(e) => send(failed(Op::Radio, e.to_string())),
+                },
+                None => send(failed(Op::Radio, not_connected())),
+            },
+            Cmd::RadioSelect(slot) => match probe.as_mut() {
+                Some(p) => match p.radio_select_slot(slot) {
+                    Ok(_) => send(query_radio_peers(p)),
+                    Err(e) => send(failed(Op::Radio, e.to_string())),
+                },
+                None => send(failed(Op::Radio, not_connected())),
+            },
+            Cmd::RadioSetAlias(slot, alias) => match probe.as_mut() {
+                Some(p) => match p.radio_set_alias(slot, &alias) {
+                    Ok(()) => send(query_radio_peers(p)),
+                    Err(e) => send(failed(Op::Radio, e.to_string())),
+                },
+                None => send(failed(Op::Radio, not_connected())),
+            },
+            Cmd::RadioClear(slot) => match probe.as_mut() {
+                Some(p) => match p.radio_clear_slot(slot) {
+                    Ok(()) => send(query_radio_peers(p)),
+                    Err(e) => send(failed(Op::Radio, e.to_string())),
+                },
+                None => send(failed(Op::Radio, not_connected())),
+            },
+            Cmd::RadioPair(slot) => match probe.as_mut() {
+                Some(p) => match p.radio_pair(slot) {
+                    Ok(()) => {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+                        let mut fail_msg: Option<String> = None;
+                        loop {
+                            std::thread::sleep(Duration::from_millis(150));
+                            match p.radio_settings() {
+                                Ok(st) if st.pair_state == RadioPairState::Running => {
+                                    if std::time::Instant::now() >= deadline {
+                                        fail_msg = Some(
+                                            tr("Pairing timed out", "配对超时").into(),
+                                        );
+                                        break;
+                                    }
+                                }
+                                Ok(st) if st.pair_state == RadioPairState::Done => break,
+                                Ok(_) => {
+                                    fail_msg = Some(
+                                        tr(
+                                            "Pairing finished without finding a peer",
+                                            "配对结束，未找到对端",
+                                        )
+                                        .into(),
+                                    );
+                                    break;
+                                }
+                                Err(e) => {
+                                    fail_msg = Some(e.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(msg) = fail_msg {
+                            send(failed(Op::Radio, msg));
+                        }
+                        send(query_radio_peers(p));
+                    }
+                    Err(e) => send(failed(Op::Radio, e.to_string())),
+                },
+                None => send(failed(Op::Radio, not_connected())),
+            },
             Cmd::Start {
                 targets,
                 divs,
@@ -451,6 +561,7 @@ pub fn run(
                         Ok(Cmd::PollCore) => send(poll_core(sampler.probe_mut())),
                         Ok(Cmd::Core(c)) => send(core_cmd(sampler.probe_mut(), c)),
                         Ok(Cmd::WifiStatus) => send(wifi_status(sampler.probe_mut())),
+                        Ok(Cmd::RadioRefresh) => send(query_radio_peers(sampler.probe_mut())),
                         Ok(Cmd::Stop) => break None,
                         Ok(other) => {
                             // 连接、断开、重新开始、改 Wi-Fi：先停掉这次采样再处理

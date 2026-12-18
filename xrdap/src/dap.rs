@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use crate::bytes::le_u32;
 use crate::lang::tr;
-use crate::raw::control::{self, DiagInfo, UartConfig, UartConfigReply};
+use crate::raw::control::{
+    self, DiagInfo, RadioPeerSlot, RadioPeerSummary, RadioSettings, UartConfig, UartConfigReply,
+};
 use crate::raw::transport::Transport;
 use crate::raw::vendor::wifi::{self, WifiStatus};
 use crate::raw::vendor::{self, Item, ItemResult, SubItem, SubRead, VendorInfo};
@@ -944,6 +946,68 @@ impl Probe {
         let req = control::uart_config_set_request(cfg)?;
         let resp = self.control_forward(&req)?;
         control::parse_uart_config(&resp)
+    }
+
+    // -------------------------------------------------------------- 无线 1 对多（0x13..0x25）
+
+    pub fn radio_settings(&mut self) -> Result<RadioSettings> {
+        let resp = self.control(&control::radio_settings_request())?;
+        control::parse_radio_settings(&resp)
+    }
+
+    pub fn radio_peers_summary(&mut self) -> Result<RadioPeerSummary> {
+        let resp = self.control(&control::radio_peers_summary_request())?;
+        control::parse_radio_peer_summary(control::OP_RADIO_PEERS, &resp)
+    }
+
+    pub fn radio_peer_slot(&mut self, slot: u8) -> Result<RadioPeerSlot> {
+        let req = control::radio_peer_slot_request(slot)?;
+        let resp = self.control(&req)?;
+        control::parse_radio_peer_slot(&resp)
+    }
+
+    pub fn radio_peers(&mut self) -> Result<(RadioSettings, RadioPeerSummary, Vec<RadioPeerSlot>)> {
+        let settings = self.radio_settings()?;
+        let summary = self.radio_peers_summary()?;
+        let count = summary.slot_count.min(control::RADIO_MAX_SLOTS);
+        let mut slots = Vec::with_capacity(usize::from(count));
+        for idx in 0..count {
+            slots.push(self.radio_peer_slot(idx)?);
+        }
+        Ok((settings, summary, slots))
+    }
+
+    pub fn radio_scan_peers(&mut self, mask: Option<u8>) -> Result<RadioPeerSummary> {
+        let resp = self.control(&control::radio_scan_peers_request(mask))?;
+        control::parse_radio_peer_summary(control::OP_RADIO_SCAN_PEERS, &resp)
+    }
+
+    pub fn radio_select_slot(&mut self, slot: u8) -> Result<(u8, bool)> {
+        let req = control::radio_select_slot_request(slot)?;
+        let resp = self.control(&req)?;
+        control::parse_radio_select_slot(&resp)
+    }
+
+    pub fn radio_set_alias(&mut self, slot: u8, alias: &str) -> Result<()> {
+        let req = control::radio_set_alias_request(slot, alias)?;
+        let resp = self.control(&req)?;
+        control::parse_radio_simple_ack(control::OP_RADIO_SET_ALIAS, &resp)
+    }
+
+    pub fn radio_clear_slot(&mut self, slot: Option<u8>) -> Result<()> {
+        let resp = self.control(&control::radio_clear_slot_request(slot))?;
+        control::parse_radio_simple_ack(control::OP_RADIO_CLEAR_SLOT, &resp)
+    }
+
+    pub fn radio_pair(&mut self, slot: Option<u8>) -> Result<()> {
+        let req = control::radio_pair_request(slot)?;
+        let resp = self.control(&req)?;
+        control::parse_radio_simple_ack(control::OP_RADIO_PAIR, &resp)
+    }
+
+    pub fn radio_unpair(&mut self) -> Result<()> {
+        let resp = self.control(&control::radio_unpair_request())?;
+        control::parse_radio_simple_ack(control::OP_RADIO_UNPAIR, &resp)
     }
 }
 
