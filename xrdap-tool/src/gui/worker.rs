@@ -485,9 +485,7 @@ pub fn run(
                             match p.radio_settings() {
                                 Ok(st) if st.pair_state == RadioPairState::Running => {
                                     if std::time::Instant::now() >= deadline {
-                                        fail_msg = Some(
-                                            tr("Pairing timed out", "配对超时").into(),
-                                        );
+                                        fail_msg = Some(tr("Pairing timed out", "配对超时").into());
                                         break;
                                     }
                                 }

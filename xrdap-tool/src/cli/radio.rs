@@ -7,9 +7,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, Subcommand};
 use xrdap::dap::Probe;
 use xrdap::lang::tr;
-use xrdap::raw::control::{
-    self, RadioPairState, RadioPeerSlot, RadioPeerSummary, RadioSettings,
-};
+use xrdap::raw::control::{self, RadioPairState, RadioPeerSlot, RadioPeerSummary, RadioSettings};
 use xrdap::trf;
 
 use super::{CliResult, ProbeOpts};
@@ -150,6 +148,23 @@ impl RadioCmd {
     }
 }
 
+fn radio_state_label(settings: &RadioSettings) -> &'static str {
+    if settings.pair_state == RadioPairState::Running {
+        return tr("pairing", "配对中");
+    }
+    if !settings.paired {
+        return tr("unpaired", "未配对");
+    }
+    match settings.role_setting {
+        control::RadioRoleSetting::Auto => match settings.role {
+            control::RadioRole::Remote => tr("standby", "待命"),
+            control::RadioRole::Host => tr("host active", "主机活跃"),
+            control::RadioRole::Local => tr("wired", "有线会话"),
+        },
+        _ => settings.role.text(),
+    }
+}
+
 fn format_peer_table(
     settings: &RadioSettings,
     summary: &RadioPeerSummary,
@@ -158,8 +173,8 @@ fn format_peer_table(
     let mut s = format!(
         "{}\n",
         trf!(
-            "Radio: setting={}, role={}, pair={}, active_slot={}, paired={}",
-            "无线：配置角色={}，当前角色={}，配对={}，活动槽位={}，已配对={}",
+            "Radio: setting={}, role={}, pair={}, active_slot={}, paired={}, state={}",
+            "无线：配置角色={}，当前角色={}，配对={}，活动槽位={}，已配对={}，状态={}",
             settings.role_setting.text(),
             settings.role.text(),
             settings.pair_state.text(),
@@ -168,7 +183,8 @@ fn format_peer_table(
                 tr("yes", "是")
             } else {
                 tr("no", "否")
-            }
+            },
+            radio_state_label(settings)
         )
     );
     for slot in slots {
@@ -253,7 +269,20 @@ pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliRe
             }
         }
         RadioCmd::Scan { .. } => {
-            let summary = probe.radio_scan_peers(None)?;
+            let summary = match probe.radio_scan_peers(None) {
+                Ok(s) => s,
+                Err(xrdap::Error::Status {
+                    status: control::RADIO_STATUS_BUSY,
+                    ..
+                }) => {
+                    return Err(tr(
+                        "Probe is busy (active debug/UART session, pairing, or forced HOST mode); disconnect or switch role to AUTO before scanning",
+                        "探针忙（当前有活动调试/串口会话、正在配对或处于强制 HOST 模式），请断开或将角色切回 AUTO 后再扫描",
+                    )
+                    .into());
+                }
+                Err(e) => return Err(e.into()),
+            };
             let (st, _, slots) = probe.radio_peers()?;
             write!(out, "{}", format_peer_table(&st, &summary, &slots))?;
         }
@@ -310,7 +339,10 @@ pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliRe
                 out,
                 "{}",
                 match slot {
-                    Some(s) => trf!("Pairing started on slot [{s}]...", "已开始在槽位 [{s}] 配对……"),
+                    Some(s) => trf!(
+                        "Pairing started on slot [{s}]...",
+                        "已开始在槽位 [{s}] 配对……"
+                    ),
                     None => tr("Pairing started...", "已开始配对……").into(),
                 }
             )?;
@@ -327,7 +359,10 @@ pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliRe
                             writeln!(
                                 out,
                                 "{}",
-                                tr("Timed out waiting for pairing to finish", "等待配对结束超时")
+                                tr(
+                                    "Timed out waiting for pairing to finish",
+                                    "等待配对结束超时"
+                                )
                             )?;
                             break;
                         }
@@ -358,11 +393,7 @@ pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliRe
             let target = if args.all { None } else { args.slot };
             probe.radio_clear_slot(target)?;
             match target {
-                Some(s) => writeln!(
-                    out,
-                    "{}",
-                    trf!("Cleared slot [{s}]", "已清除槽位 [{s}]")
-                )?,
+                Some(s) => writeln!(out, "{}", trf!("Cleared slot [{s}]", "已清除槽位 [{s}]"))?,
                 None => writeln!(out, "{}", tr("Cleared all 8 slots", "已清除全部 8 个槽位"))?,
             }
         }
@@ -427,5 +458,6 @@ mod tests {
         assert!(text.contains("*[0]"));
         assert!(text.contains("stm32g4"));
         assert!(text.contains("-44 dBm"));
+        assert!(text.contains("state=") || text.contains("状态="));
     }
 }

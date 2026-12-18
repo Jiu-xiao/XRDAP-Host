@@ -1056,7 +1056,10 @@ pub fn parse_radio_peer_slot(resp: &[u8]) -> Result<RadioPeerSlot> {
     let mut peer_uid = [0u8; 12];
     peer_uid.copy_from_slice(&resp[11..23]);
     let alias_raw = &resp[23..39];
-    let alias_end = alias_raw.iter().position(|&b| b == 0).unwrap_or(alias_raw.len());
+    let alias_end = alias_raw
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(alias_raw.len());
     let alias = String::from_utf8_lossy(&alias_raw[..alias_end]).into_owned();
     Ok(RadioPeerSlot {
         slot: resp[2],
@@ -1120,7 +1123,10 @@ pub fn radio_status_text(status: u8) -> &'static str {
             "probe is not paired or radio is not running",
             "探针未配对或无线未运行",
         ),
-        RADIO_STATUS_BUSY => tr("pairing is in progress", "配对正在进行中"),
+        RADIO_STATUS_BUSY => tr(
+            "radio is busy (pairing, active debug/UART session, or forced HOST mode; end session or switch role back to AUTO)",
+            "无线正忙（正在配对、存在活跃调试/串口会话，或处于强制 HOST 模式；请结束会话或切回 AUTO）",
+        ),
         STATUS_BAD_REQUEST => tr("malformed control port request", "控制口请求格式不对"),
         STATUS_UNSUPPORTED => tr(
             "the probe does not support radio forwarding (0x30)",
@@ -1396,7 +1402,10 @@ mod tests {
         assert!(radio_set_alias_request(2, "12345678901234567").is_err());
         assert!(radio_set_alias_request(2, "bad\0alias").is_err());
 
-        assert_eq!(radio_select_slot_request(5).unwrap(), [OP_RADIO_SELECT_SLOT, 5]);
+        assert_eq!(
+            radio_select_slot_request(5).unwrap(),
+            [OP_RADIO_SELECT_SLOT, 5]
+        );
         assert_eq!(radio_clear_slot_request(None), [OP_RADIO_CLEAR_SLOT, 0xFF]);
     }
 }

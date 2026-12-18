@@ -35,13 +35,25 @@ impl App {
                     );
                 }
                 Some(Ok(data)) => {
+                    let state_str = if data.settings.pair_state == xrdap::RadioPairState::Running {
+                        tr("pairing", "配对中")
+                    } else if !data.settings.paired {
+                        tr("unpaired", "未配对")
+                    } else if data.settings.role_setting == xrdap::raw::control::RadioRoleSetting::Auto
+                        && data.settings.role == xrdap::raw::control::RadioRole::Remote
+                    {
+                        tr("standby", "待命")
+                    } else {
+                        data.settings.role.text()
+                    };
                     ui.label(
                         RichText::new(trf!(
-                            "Mode: {} · Role: {} · Pair: {} · Active slot [{}]",
-                            "模式：{} · 角色：{} · 配对：{} · 当前槽位 [{}]",
+                            "Mode: {} · Role: {} · Pair: {} · State: {} · Active slot [{}]",
+                            "模式：{} · 角色：{} · 配对：{} · 状态：{} · 当前槽位 [{}]",
                             data.settings.role_setting.text(),
                             data.settings.role.text(),
                             data.settings.pair_state.text(),
+                            state_str,
                             data.summary.active_slot
                         ))
                         .small(),
@@ -90,9 +102,9 @@ impl App {
                                             Color32::from_rgb(255, 165, 30)
                                         }
                                     } else if slot.online {
-                                        Color32::from_rgb(30, 225, 165)
+                                        Color32::from_rgb(35, 235, 115)
                                     } else if slot.valid {
-                                        Color32::from_rgb(65, 125, 255)
+                                        Color32::from_rgb(45, 115, 255)
                                     } else {
                                         Color32::from_gray(95)
                                     };
