@@ -31,10 +31,11 @@ use std::time::{Duration, Instant};
 
 use xrdap::raw::control::{
     self, DiagInfo, UartConfig, UartParity, UartStopBits, DIAG_FLAG_SAMPLING, OP_DIAG,
-    OP_RADIO_CLEAR_SLOT, OP_RADIO_FORWARD, OP_RADIO_PEERS, OP_RADIO_SELECT_SLOT, OP_RADIO_SETTINGS,
-    OP_UART_CONFIG, RADIO_MAX_SLOTS, RADIO_RSSI_UNKNOWN, RADIO_STATUS_BAD_REQUEST,
-    RADIO_STATUS_NOT_PAIRED, RADIO_STATUS_TIMEOUT, STATUS_BAD_REQUEST, STATUS_OK,
-    UART_CONFIG_SET_REQUEST_SIZE, UART_FLAG_ACTIVE, UART_FLAG_REMOTE,
+    OP_RADIO_CLEAR_SLOT, OP_RADIO_FORWARD, OP_RADIO_PEERS, OP_RADIO_SCAN_PEERS,
+    OP_RADIO_SELECT_SLOT, OP_RADIO_SETTINGS, OP_UART_CONFIG, RADIO_MAX_SLOTS, RADIO_RSSI_UNKNOWN,
+    RADIO_STATUS_BAD_REQUEST, RADIO_STATUS_BUSY, RADIO_STATUS_NOT_PAIRED, RADIO_STATUS_TIMEOUT,
+    STATUS_BAD_REQUEST, STATUS_OK, UART_CONFIG_SET_REQUEST_SIZE, UART_FLAG_ACTIVE,
+    UART_FLAG_REMOTE,
 };
 use xrdap::raw::frame::{
     tcp_frame, TCP_HEADER_LEN, TCP_MAGIC, TCP_TYPE_CONTROL_REQUEST, TCP_TYPE_CONTROL_RESPONSE,
@@ -648,6 +649,7 @@ impl State {
             OP_RADIO_PEERS => self.handle_radio_peers(req),
             OP_RADIO_SELECT_SLOT => self.handle_radio_select_slot(req),
             OP_RADIO_CLEAR_SLOT => self.handle_radio_clear_slot(req),
+            OP_RADIO_SCAN_PEERS => self.handle_radio_scan_peers(req),
             OP_RADIO_FORWARD => self.handle_forward(req),
             _ => vec![op, CONTROL_UNSUPPORTED],
         }
@@ -773,6 +775,33 @@ impl State {
             return vec![OP_RADIO_CLEAR_SLOT, RADIO_STATUS_BAD_REQUEST];
         }
         vec![OP_RADIO_CLEAR_SLOT, STATUS_OK]
+    }
+
+    fn handle_radio_scan_peers(&self, req: &[u8]) -> Vec<u8> {
+        let Some(ref rs) = self.radio_slots else {
+            return vec![OP_RADIO_SCAN_PEERS, CONTROL_UNSUPPORTED];
+        };
+        if req.len() > 2 {
+            return vec![OP_RADIO_SCAN_PEERS, RADIO_STATUS_BAD_REQUEST];
+        }
+        if self.connected.is_some() {
+            return vec![OP_RADIO_SCAN_PEERS, RADIO_STATUS_BUSY];
+        }
+        let mut out = vec![0u8; control::RADIO_PEER_SUMMARY_SIZE];
+        out[0] = OP_RADIO_SCAN_PEERS;
+        out[1] = STATUS_OK;
+        out[2] = RADIO_MAX_SLOTS;
+        out[3] = rs.active_slot;
+        out[4] = rs.valid_mask;
+        out[5] = rs.online_mask;
+        for i in 0..usize::from(RADIO_MAX_SLOTS) {
+            out[6 + i] = if (rs.online_mask & (1u8 << i)) != 0 {
+                (-30i8) as u8
+            } else {
+                RADIO_RSSI_UNKNOWN as u8
+            };
+        }
+        out
     }
 
     fn handle_uart_config(&mut self, req: &[u8]) -> Vec<u8> {

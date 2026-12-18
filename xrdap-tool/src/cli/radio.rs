@@ -349,12 +349,15 @@ pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliRe
             if *no_wait {
                 return Ok(());
             }
-            let deadline = Instant::now() + Duration::from_secs(12);
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs(12);
+            let mut saw_running = false;
             loop {
                 thread::sleep(Duration::from_millis(150));
                 let st = probe.radio_settings()?;
                 match st.pair_state {
                     RadioPairState::Running => {
+                        saw_running = true;
                         if Instant::now() >= deadline {
                             writeln!(
                                 out,
@@ -379,6 +382,8 @@ pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliRe
                         )?;
                         break;
                     }
+                    RadioPairState::Idle
+                        if !saw_running && start.elapsed() < Duration::from_secs(1) => {}
                     RadioPairState::Failed | RadioPairState::Idle => {
                         return Err(tr(
                             "Pairing finished without finding a peer",

@@ -138,6 +138,10 @@ pub enum Event {
         cleared: bool,
     },
     RadioPeers(Result<RadioPanelData, String>),
+    RadioPaired {
+        slot: Option<u8>,
+        link_id: u32,
+    },
 }
 
 fn failed(op: Op, msg: impl Into<String>) -> Event {
@@ -531,10 +535,27 @@ pub fn run(
                 None => send(Event::RadioPeers(Err(not_connected().into()))),
             },
             Cmd::RadioScan => match probe.as_mut() {
-                Some(p) => match p.radio_scan_peers(None) {
-                    Ok(_) => send(query_radio_peers(p)),
-                    Err(e) => send(failed(Op::Radio, e.to_string())),
-                },
+                Some(p) => {
+                    let was_attached = target_attached;
+                    if target_attached {
+                        p.disconnect();
+                        target_attached = false;
+                    }
+                    match p.radio_scan_peers(None) {
+                        Ok(_) => {
+                            if was_attached {
+                                target_attached = attach_target(p, clock, &send);
+                            }
+                            send(query_radio_peers(p));
+                        }
+                        Err(e) => {
+                            if was_attached {
+                                target_attached = attach_target(p, clock, &send);
+                            }
+                            send(failed(Op::Radio, e.to_string()));
+                        }
+                    }
+                }
                 None => send(failed(Op::Radio, not_connected())),
             },
             Cmd::RadioSelect(slot) => match probe.as_mut() {
@@ -608,19 +629,33 @@ pub fn run(
                     }
                     match p.radio_pair(slot) {
                         Ok(()) => {
-                            let deadline = std::time::Instant::now() + Duration::from_secs(12);
+                            let start = std::time::Instant::now();
+                            let deadline = start + Duration::from_secs(12);
+                            let mut saw_running = false;
                             let mut fail_msg: Option<String> = None;
+                            let mut paired_link_id = 0u32;
                             loop {
                                 std::thread::sleep(Duration::from_millis(150));
                                 match p.radio_settings() {
                                     Ok(st) if st.pair_state == RadioPairState::Running => {
+                                        saw_running = true;
                                         if std::time::Instant::now() >= deadline {
                                             fail_msg =
                                                 Some(tr("Pairing timed out", "配对超时").into());
                                             break;
                                         }
                                     }
-                                    Ok(st) if st.pair_state == RadioPairState::Done => break,
+                                    Ok(st) if st.pair_state == RadioPairState::Done => {
+                                        paired_link_id = st.link_id;
+                                        break;
+                                    }
+                                    Ok(st)
+                                        if st.pair_state == RadioPairState::Idle
+                                            && !saw_running
+                                            && start.elapsed() < Duration::from_secs(1) =>
+                                    {
+                                        continue;
+                                    }
                                     Ok(_) => {
                                         fail_msg = Some(
                                             tr(
@@ -647,6 +682,10 @@ pub fn run(
                                     .into())));
                                 }
                             } else {
+                                send(Event::RadioPaired {
+                                    slot,
+                                    link_id: paired_link_id,
+                                });
                                 target_attached = attach_target(p, clock, &send);
                             }
                             send(query_radio_peers(p));
@@ -985,6 +1024,39 @@ mod tests {
         assert!(matches!(
             next(&ev_rx, |e| matches!(e, Event::RadioPeers(_))),
             Event::RadioPeers(Ok(d)) if d.summary.active_slot == 2
+        ));
+
+        drop(cmd_tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn radio_scan_detaches_and_reattaches_target() {
+        let sim = xrdap_sim::Sim::new();
+        let mut slot_has_target = [false; 8];
+        slot_has_target[0] = true;
+        sim.enable_radio_slots(0, 0b0000_0001, slot_has_target);
+        let (cmd_tx, cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        let worker = std::thread::spawn(move || run(cmd_rx, ev_tx, || {}, "127.0.0.1:0"));
+        let spec = sim.serve_tcp().to_string();
+        cmd_tx
+            .send(Cmd::Connect(Conn { spec, baud: None }, 4_000_000))
+            .unwrap();
+        assert!(matches!(
+            next(&ev_rx, |e| matches!(e, Event::Connected { .. })),
+            Event::Connected { target: Ok(_), .. }
+        ));
+        next(&ev_rx, |e| matches!(e, Event::RadioPeers(Ok(_))));
+
+        cmd_tx.send(Cmd::RadioScan).unwrap();
+        assert!(matches!(
+            next(&ev_rx, |e| matches!(e, Event::Target(_))),
+            Event::Target(Ok(t)) if t.contains("DPIDR")
+        ));
+        assert!(matches!(
+            next(&ev_rx, |e| matches!(e, Event::RadioPeers(_))),
+            Event::RadioPeers(Ok(d)) if d.summary.online_mask == 0b0000_0001
         ));
 
         drop(cmd_tx);

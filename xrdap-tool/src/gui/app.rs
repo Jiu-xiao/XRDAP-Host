@@ -399,6 +399,18 @@ impl App {
                 }
                 self.radio = Some(res);
             }
+            Event::RadioPaired { slot, link_id } => {
+                self.log(match slot {
+                    Some(s) => trf!(
+                        "Pairing succeeded (slot [{s}], link_id=0x{link_id:08X})",
+                        "配对成功（槽位 [{s}]，link_id=0x{link_id:08X}）"
+                    ),
+                    None => trf!(
+                        "Pairing succeeded (link_id=0x{link_id:08X})",
+                        "配对成功（link_id=0x{link_id:08X}）"
+                    ),
+                });
+            }
             Event::WifiApplied { cleared } => {
                 self.wifi_busy = false;
                 self.log(if cleared {

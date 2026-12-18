@@ -167,6 +167,12 @@ impl App {
                 }
             });
         if let Some(c) = cmd {
+            if let Cmd::RadioPair(Some(idx)) = c {
+                self.log(trf!(
+                    "Starting 10 s pairing on slot [{idx}] (put the peer probe into pairing mode too)...",
+                    "已开始在槽位 [{idx}] 配对（10 秒，请同时让对端进入配对）……"
+                ));
+            }
             self.radio_busy = true;
             self.send(c);
         }
