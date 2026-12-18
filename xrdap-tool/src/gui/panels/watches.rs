@@ -172,8 +172,10 @@ impl App {
         }
         for i in writes {
             if !self.usable() {
-                self.watches[i].note = if self.connected {
+                self.watches[i].note = if self.share.is_some() {
                     tr("The probe is shared as USB DAP", "探针正在共享为 USB DAP").into()
+                } else if self.connected {
+                    tr("No target connected", "未连接目标").into()
                 } else {
                     tr("Not connected yet", "还没有连接").into()
                 };

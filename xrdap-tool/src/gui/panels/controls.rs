@@ -97,6 +97,11 @@ impl App {
                 "The probe is shared with another debug tool; stop sharing first",
                 "探针正在共享给别的调试工具，先停止共享",
             )
+        } else if !self.target_connected {
+            tr(
+                "No target connected; connect a target or select an online radio slot first",
+                "未连接目标；请先连接目标或在无线配对中切换到在线槽位",
+            )
         } else if self.elf_loading.is_some() {
             tr("The ELF is still loading", "ELF 还在读取")
         } else if self.watches.is_empty() {

@@ -53,6 +53,22 @@ impl App {
         }
     }
 
+    fn reconnect_target(&mut self) {
+        let clock = match xrdap::dap::parse_clock(&self.clock) {
+            Ok(c) => c,
+            Err(e) => {
+                self.log(format!("SWD {e}"));
+                return;
+            }
+        };
+        self.log(trf!(
+            "Connecting target, SWD {clock} Hz...",
+            "连接目标，SWD {clock} Hz……"
+        ));
+        self.target_busy = true;
+        self.send(Cmd::ReconnectTarget(clock));
+    }
+
     /// 在后台找 USB、局域网上的探针和系统列出的串口（不打开串口），找完唤醒界面。
     pub(crate) fn start_finding(&mut self) {
         if self.finding.is_some() || self.connected {
@@ -146,6 +162,8 @@ impl App {
             ui.separator();
         }
         let editable = !self.connected && !self.connecting;
+        let clock_editable =
+            !self.connecting && !self.sampling && !self.target_busy && self.share.is_none();
         ui.add_enabled_ui(editable, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr("Probe", "探针"));
@@ -161,7 +179,9 @@ impl App {
                      xrdap-aabbcc.local，和命令行的 -p 写法相同",
                 ));
             });
-            ui.horizontal(|ui| {
+        });
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(editable, |ui| {
                 ui.label(tr("Serial baud rate", "串口波特率"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.baud)
@@ -172,6 +192,8 @@ impl App {
                     "Empty: chosen by serial chip: CH343 and similar 4000000, CP2102 and CH340 921600, other chips try both",
                     "不填时按串口芯片自动选：CH343 等 4000000，CP2102、CH340 921600，其他芯片两个都试",
                 ));
+            });
+            ui.add_enabled_ui(clock_editable, |ui| {
                 ui.label(tr("SWD clock", "SWD 时钟"));
                 ui.add(egui::TextEdit::singleline(&mut self.clock).desired_width(60.0));
             });
@@ -180,6 +202,19 @@ impl App {
             if self.connected {
                 if ui.button(tr("Disconnect", "断开")).clicked() {
                     self.send(Cmd::Disconnect);
+                }
+                if self.share.is_none() && !self.sampling {
+                    if self.target_busy {
+                        ui.add(egui::Spinner::new());
+                        ui.label(tr("Connecting target...", "连接目标中……"));
+                    } else if self.target_connected {
+                        if ui.button(tr("Reconnect target", "重连目标")).clicked() {
+                            self.reconnect_target();
+                        }
+                    } else if theme::primary_button(ui, tr("Connect target", "连接目标")).clicked()
+                    {
+                        self.reconnect_target();
+                    }
                 }
             } else if self.connecting {
                 ui.add(egui::Spinner::new());
@@ -191,9 +226,19 @@ impl App {
         });
         if self.connected {
             ui.label(RichText::new(&self.probe_desc).small());
-            ui.label(RichText::new(&self.target_desc).small());
-            if self.share.is_none() {
-                self.ui_core(ui);
+            if self.target_connected {
+                ui.label(RichText::new(&self.target_desc).small());
+                if self.share.is_none() {
+                    self.ui_core(ui);
+                }
+            } else if let Some(err) = &self.target_error {
+                theme::fail(ui, trf!("Target not connected: {err}", "未连接目标：{err}"));
+            } else {
+                ui.label(
+                    RichText::new(tr("Target not connected", "未连接目标"))
+                        .weak()
+                        .small(),
+                );
             }
             ui.separator();
             self.ui_share(ui);

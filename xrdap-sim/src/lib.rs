@@ -31,9 +31,10 @@ use std::time::{Duration, Instant};
 
 use xrdap::raw::control::{
     self, DiagInfo, UartConfig, UartParity, UartStopBits, DIAG_FLAG_SAMPLING, OP_DIAG,
-    OP_RADIO_FORWARD, OP_UART_CONFIG, RADIO_STATUS_BAD_REQUEST, RADIO_STATUS_NOT_PAIRED,
-    RADIO_STATUS_TIMEOUT, STATUS_BAD_REQUEST, UART_CONFIG_SET_REQUEST_SIZE, UART_FLAG_ACTIVE,
-    UART_FLAG_REMOTE,
+    OP_RADIO_CLEAR_SLOT, OP_RADIO_FORWARD, OP_RADIO_PEERS, OP_RADIO_SELECT_SLOT, OP_RADIO_SETTINGS,
+    OP_UART_CONFIG, RADIO_MAX_SLOTS, RADIO_RSSI_UNKNOWN, RADIO_STATUS_BAD_REQUEST,
+    RADIO_STATUS_NOT_PAIRED, RADIO_STATUS_TIMEOUT, STATUS_BAD_REQUEST, STATUS_OK,
+    UART_CONFIG_SET_REQUEST_SIZE, UART_FLAG_ACTIVE, UART_FLAG_REMOTE,
 };
 use xrdap::raw::frame::{
     tcp_frame, TCP_HEADER_LEN, TCP_MAGIC, TCP_TYPE_CONTROL_REQUEST, TCP_TYPE_CONTROL_RESPONSE,
@@ -133,6 +134,15 @@ enum RemotePeer {
     },
 }
 
+/// 模拟 1 对多无线配对槽位。
+#[derive(Clone)]
+struct SimRadioSlots {
+    active_slot: u8,
+    valid_mask: u8,
+    online_mask: u8,
+    slot_has_target: [bool; 8],
+}
+
 struct State {
     /// 功能位（INFO 偏移 3）
     features: u32,
@@ -143,6 +153,8 @@ struct State {
     uart_config: UartConfig,
     uart_flags: u8,
     remote: RemotePeer,
+    target_present: bool,
+    radio_slots: Option<SimRadioSlots>,
     regions: Vec<Region>,
     counters: Vec<Counter>,
     /// 计数器的零点（探针时间）；系统复位时重新开始
@@ -201,6 +213,8 @@ impl Sim {
             uart_config: UartConfig::default(),
             uart_flags: UART_FLAG_ACTIVE,
             remote: RemotePeer::NotPaired,
+            target_present: true,
+            radio_slots: None,
             regions: vec![
                 Region {
                     start: FLASH,
@@ -359,6 +373,32 @@ impl Sim {
     /// 让 `Radio::Op::kForward (0x30)` 模拟远端无应答超时（状态 1）。
     pub fn set_remote_timeout(&self) {
         self.st().remote = RemotePeer::Timeout;
+    }
+
+    /// 设置 SWD 目标是否在位；为 false 时 `DAP_Transfer` 回 `SWD ACK NO_ANSWER (7)`。
+    pub fn set_target_present(&self, present: bool) {
+        self.st().target_present = present;
+    }
+
+    /// 开启 1 对多无线槽位模拟，并按当前活动槽位同步 SWD 目标在位状态。
+    pub fn enable_radio_slots(&self, active: u8, valid_mask: u8, slot_has_target: [bool; 8]) {
+        let mut st = self.st();
+        let active = active & 7;
+        let online_mask = (0..8u8).fold(0u8, |m, i| {
+            if (valid_mask & (1 << i)) != 0 && slot_has_target[usize::from(i)] {
+                m | (1 << i)
+            } else {
+                m
+            }
+        });
+        st.target_present =
+            (valid_mask & (1 << active)) != 0 && slot_has_target[usize::from(active)];
+        st.radio_slots = Some(SimRadioSlots {
+            active_slot: active,
+            valid_mask,
+            online_mask,
+            slot_has_target,
+        });
     }
 
     /// 当前 UART 线缆参数（经 `kOpUartConfig = 0x41` 修改后更新）。
@@ -604,6 +644,10 @@ impl State {
             }
             OP_DIAG => self.handle_diag(req),
             OP_UART_CONFIG => self.handle_uart_config(req),
+            OP_RADIO_SETTINGS => self.handle_radio_settings(req),
+            OP_RADIO_PEERS => self.handle_radio_peers(req),
+            OP_RADIO_SELECT_SLOT => self.handle_radio_select_slot(req),
+            OP_RADIO_CLEAR_SLOT => self.handle_radio_clear_slot(req),
             OP_RADIO_FORWARD => self.handle_forward(req),
             _ => vec![op, CONTROL_UNSUPPORTED],
         }
@@ -618,6 +662,117 @@ impl State {
             info.flags |= DIAG_FLAG_SAMPLING;
         }
         control::encode_diag_response(&info).to_vec()
+    }
+
+    fn handle_radio_settings(&self, req: &[u8]) -> Vec<u8> {
+        let Some(ref rs) = self.radio_slots else {
+            return vec![OP_RADIO_SETTINGS, CONTROL_UNSUPPORTED];
+        };
+        if req.len() != 1 {
+            return vec![OP_RADIO_SETTINGS, STATUS_BAD_REQUEST];
+        }
+        let active_valid = (rs.valid_mask & (1u8 << rs.active_slot)) != 0;
+        let mut out = vec![0u8; control::RADIO_SETTINGS_RESPONSE_SIZE];
+        out[0] = OP_RADIO_SETTINGS;
+        out[1] = STATUS_OK;
+        out[2] = 0; // AUTO
+        out[4] = u8::from(active_valid);
+        out[6] = if active_valid { 1 } else { 2 }; // Host / Remote standby
+        out[7] = 0; // Idle
+        out[8..12].copy_from_slice(&(0x1000u32 + u32::from(rs.active_slot)).to_le_bytes());
+        if active_valid {
+            out[12] = 0xAA;
+            out[17] = rs.active_slot;
+        }
+        out
+    }
+
+    fn handle_radio_peers(&self, req: &[u8]) -> Vec<u8> {
+        let Some(ref rs) = self.radio_slots else {
+            return vec![OP_RADIO_PEERS, CONTROL_UNSUPPORTED];
+        };
+        if req.len() == 1 {
+            let mut out = vec![0u8; control::RADIO_PEER_SUMMARY_SIZE];
+            out[0] = OP_RADIO_PEERS;
+            out[1] = STATUS_OK;
+            out[2] = RADIO_MAX_SLOTS;
+            out[3] = rs.active_slot;
+            out[4] = rs.valid_mask;
+            out[5] = rs.online_mask;
+            for i in 0..usize::from(RADIO_MAX_SLOTS) {
+                out[6 + i] = if (rs.online_mask & (1u8 << i)) != 0 {
+                    (-30i8) as u8
+                } else {
+                    RADIO_RSSI_UNKNOWN as u8
+                };
+            }
+            return out;
+        }
+        if req.len() != 2 || req[1] >= RADIO_MAX_SLOTS {
+            return vec![OP_RADIO_PEERS, STATUS_BAD_REQUEST];
+        }
+        let slot = req[1];
+        let valid = (rs.valid_mask & (1u8 << slot)) != 0;
+        let active = slot == rs.active_slot;
+        let online = (rs.online_mask & (1u8 << slot)) != 0;
+        let mut out = vec![0u8; control::RADIO_PEER_SLOT_SIZE];
+        out[0] = OP_RADIO_PEERS;
+        out[1] = STATUS_OK;
+        out[2] = slot;
+        out[3] = u8::from(valid);
+        out[4] = u8::from(active);
+        out[5] = u8::from(online);
+        out[6] = if online {
+            (-30i8) as u8
+        } else {
+            RADIO_RSSI_UNKNOWN as u8
+        };
+        out[7..11].copy_from_slice(&(0x1000u32 + u32::from(slot)).to_le_bytes());
+        if valid {
+            out[11] = 0xAA;
+            out[16] = slot;
+        }
+        out
+    }
+
+    fn handle_radio_select_slot(&mut self, req: &[u8]) -> Vec<u8> {
+        let Some(ref mut rs) = self.radio_slots else {
+            return vec![OP_RADIO_SELECT_SLOT, CONTROL_UNSUPPORTED];
+        };
+        if req.len() != 2 || req[1] >= RADIO_MAX_SLOTS {
+            return vec![OP_RADIO_SELECT_SLOT, RADIO_STATUS_BAD_REQUEST];
+        }
+        let slot = req[1];
+        rs.active_slot = slot;
+        let has_peer = (rs.valid_mask & (1u8 << slot)) != 0;
+        self.target_present = has_peer && rs.slot_has_target[usize::from(slot)];
+        vec![OP_RADIO_SELECT_SLOT, STATUS_OK, slot, u8::from(has_peer)]
+    }
+
+    fn handle_radio_clear_slot(&mut self, req: &[u8]) -> Vec<u8> {
+        let Some(ref mut rs) = self.radio_slots else {
+            return vec![OP_RADIO_CLEAR_SLOT, CONTROL_UNSUPPORTED];
+        };
+        if req.len() != 2 {
+            return vec![OP_RADIO_CLEAR_SLOT, RADIO_STATUS_BAD_REQUEST];
+        }
+        if req[1] == 0xFF {
+            rs.valid_mask = 0;
+            rs.online_mask = 0;
+            rs.slot_has_target = [false; 8];
+            self.target_present = false;
+        } else if req[1] < RADIO_MAX_SLOTS {
+            let bit = 1u8 << req[1];
+            rs.valid_mask &= !bit;
+            rs.online_mask &= !bit;
+            rs.slot_has_target[usize::from(req[1])] = false;
+            if req[1] == rs.active_slot {
+                self.target_present = false;
+            }
+        } else {
+            return vec![OP_RADIO_CLEAR_SLOT, RADIO_STATUS_BAD_REQUEST];
+        }
+        vec![OP_RADIO_CLEAR_SLOT, STATUS_OK]
     }
 
     fn handle_uart_config(&mut self, req: &[u8]) -> Vec<u8> {
@@ -938,6 +1093,9 @@ impl State {
     /// DAP_Transfer 只模拟 DP 寄存器：DPIDR、CTRL/STAT（上电请求立即应答）、SELECT、RDBUFF。
     /// AP 访问回 FAULT。
     fn dap_transfer(&mut self, req: &[u8]) -> Vec<u8> {
+        if !self.target_present {
+            return vec![0x05, 0, 7];
+        }
         let count = req.get(2).copied().unwrap_or(0) as usize;
         let mut pos = 3;
         let mut data = Vec::new();

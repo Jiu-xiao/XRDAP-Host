@@ -44,6 +44,9 @@ pub struct App {
     pub(super) clock: String,
     pub(super) connecting: bool,
     pub(super) connected: bool,
+    pub(super) target_connected: bool,
+    pub(super) target_busy: bool,
+    pub(super) target_error: Option<String>,
     pub(super) probe_desc: String,
     pub(super) target_desc: String,
     pub(super) core_info: String,
@@ -148,6 +151,9 @@ impl App {
             clock: get("xrdap.clock").unwrap_or_else(|| "4M".into()),
             connecting: false,
             connected: false,
+            target_connected: false,
+            target_busy: false,
+            target_error: None,
             probe_desc: String::new(),
             target_desc: String::new(),
             core_info: String::new(),
@@ -230,9 +236,9 @@ impl App {
         }
     }
 
-    /// 能不能读写、采样、控制内核：已连接，且探针没有共享给外部工具。
+    /// 能不能读写、采样、控制内核：已连接探针与目标，且探针没有共享给外部工具。
     pub(super) fn usable(&self) -> bool {
-        self.connected && self.share.is_none()
+        self.connected && self.target_connected && self.share.is_none()
     }
 
     fn on_frames(&mut self, frames: Vec<HostFrame>) {
@@ -297,12 +303,58 @@ impl App {
             Event::Connected { probe, target } => {
                 self.connecting = false;
                 self.connected = true;
-                self.log(trf!(
-                    "Connected: {probe}; {target}",
-                    "已连接：{probe}；{target}"
-                ));
+                self.target_busy = false;
                 self.probe_desc = probe;
-                self.target_desc = target;
+                match target {
+                    Ok(t) => {
+                        self.target_connected = true;
+                        self.target_desc = t;
+                        self.target_error = None;
+                        self.log(trf!(
+                            "Connected: {}; {}",
+                            "已连接：{}；{}",
+                            self.probe_desc,
+                            self.target_desc
+                        ));
+                    }
+                    Err(err) => {
+                        self.target_connected = false;
+                        self.target_desc.clear();
+                        self.target_error = Some(err.clone());
+                        self.core = None;
+                        self.core_info.clear();
+                        self.core_busy = false;
+                        self.log(trf!(
+                            "Connected probe {} (target not connected: {err})",
+                            "已连接探针 {}（未连接目标：{err}）",
+                            self.probe_desc
+                        ));
+                    }
+                }
+            }
+            Event::Target(res) => {
+                self.target_busy = false;
+                match res {
+                    Ok(t) => {
+                        self.target_connected = true;
+                        self.target_desc = t;
+                        self.target_error = None;
+                        self.log(trf!(
+                            "Target connected: {}",
+                            "目标已连接：{}",
+                            self.target_desc
+                        ));
+                    }
+                    Err(err) => {
+                        self.target_connected = false;
+                        self.target_desc.clear();
+                        self.target_error = Some(err.clone());
+                        self.core = None;
+                        self.core_info.clear();
+                        self.core_busy = false;
+                        self.log(trf!("Target not connected: {err}", "未连接目标：{err}"));
+                    }
+                }
             }
             Event::CoreInfo(text) => self.core_info = text,
             Event::Core { cmd, status } => self.on_core(cmd, status),
@@ -370,7 +422,12 @@ impl App {
                 self.radio_aliases = Default::default();
                 self.core = None;
                 self.core_info.clear();
+                self.core_busy = false;
                 self.connected = false;
+                self.target_connected = false;
+                self.target_busy = false;
+                self.target_desc.clear();
+                self.target_error = None;
                 self.sampling = false;
                 self.log(tr("Disconnected", "已断开").into());
             }
@@ -379,6 +436,9 @@ impl App {
                     Op::Connect => {
                         self.connecting = false;
                         self.connected = false;
+                        self.target_connected = false;
+                        self.target_busy = false;
+                        self.target_error = None;
                     }
                     Op::Share => self.share_busy = false,
                     Op::Wifi => self.wifi_busy = false,
@@ -596,7 +656,8 @@ impl eframe::App for App {
             self.ui_plot(ui);
         });
         self.ui_tree(ctx);
-        if self.sampling || self.starting || self.connecting {
+        if self.sampling || self.starting || self.connecting || self.target_busy || self.radio_busy
+        {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
         // 连接期间每 0.5 秒读一次内核状态（读 DHCSR 是一次厂商 READ，采样期间也可以）
@@ -738,5 +799,29 @@ mod tests {
         wait_elf(&mut a);
         assert_eq!(a.watches.len(), 1);
         assert_eq!((a.watches[0].div, a.watches[0].chart), (10, 2));
+    }
+
+    #[test]
+    fn probe_only_connection_and_target_transitions() {
+        let mut a = app();
+        a.handle(Event::Connected {
+            probe: "USB XRobot".into(),
+            target: Err("no answer".into()),
+        });
+        assert!(a.connected);
+        assert!(!a.target_connected);
+        assert!(!a.usable());
+        assert_eq!(a.target_error.as_deref(), Some("no answer"));
+
+        a.handle(Event::Target(Ok("DPIDR 0x2BA01477".into())));
+        a.handle(Event::CoreInfo("Cortex-M4".into()));
+        assert!(a.connected && a.target_connected && a.usable());
+        assert!(a.target_error.is_none());
+        assert_eq!(a.target_desc, "DPIDR 0x2BA01477");
+
+        a.handle(Event::Target(Err("slot empty".into())));
+        assert!(a.connected && !a.target_connected && !a.usable());
+        assert!(a.core.is_none() && a.core_info.is_empty());
+        assert_eq!(a.target_error.as_deref(), Some("slot empty"));
     }
 }

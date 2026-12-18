@@ -30,6 +30,7 @@ pub struct Conn {
 
 pub enum Cmd {
     Connect(Conn, u32),
+    ReconnectTarget(u32),
     Disconnect,
     /// 读一次，tag 原样带回
     Read(u64, Vec<Target>),
@@ -92,8 +93,9 @@ pub enum Op {
 pub enum Event {
     Connected {
         probe: String,
-        target: String,
+        target: Result<String, String>,
     },
+    Target(Result<String, String>),
     Disconnected,
     /// 一个操作失败；`msg` 直接给用户看
     Failed {
@@ -148,6 +150,11 @@ fn failed(op: Op, msg: impl Into<String>) -> Event {
 fn not_connected() -> &'static str {
     tr("Not connected yet", "还没有连接")
 }
+
+fn no_target() -> &'static str {
+    tr("No target connected", "未连接目标")
+}
+
 const TIMEOUT: Duration = Duration::from_millis(2000);
 
 fn open(conn: &Conn) -> Result<Probe, String> {
@@ -247,6 +254,28 @@ fn poll_core(probe: &mut Probe) -> Event {
     }
 }
 
+fn attach_target(probe: &mut Probe, clock: u32, send: &impl Fn(Event)) -> bool {
+    match probe.connect(clock) {
+        Ok(t) => {
+            send(Event::Target(Ok(t.describe())));
+            match cortex::info(probe) {
+                Ok(i) => send(Event::CoreInfo(i.describe())),
+                Err(e) => send(Event::CoreInfo(trf!(
+                    "Cannot read CPUID ({e})",
+                    "读不到 CPUID（{e}）"
+                ))),
+            }
+            send(poll_core(probe));
+            true
+        }
+        Err(e) => {
+            probe.disconnect();
+            send(Event::Target(Err(e.to_string())));
+            false
+        }
+    }
+}
+
 /// 后台线程的主循环，直到界面关掉命令通道。`share_listen` 是共享为 USB DAP 时的监听地址。
 pub fn run(
     rx: Receiver<Cmd>,
@@ -278,6 +307,7 @@ pub fn run(
         }
     };
     let mut probe: Option<Probe> = None;
+    let mut target_attached = false;
     let mut share: Option<Share> = None;
     let mut clock = 0u32;
     let mut pending: Option<Cmd> = None;
@@ -299,23 +329,24 @@ pub fn run(
                 Cmd::Share(false) => {
                     let mut p = s.stop();
                     send(Event::ShareStopped);
-                    if let Err(e) = p.connect(clock) {
-                        send(failed(
-                            Op::Share,
-                            trf!(
-                                "Reconnecting the target failed: {e}",
-                                "重新连接目标失败：{e}"
-                            ),
-                        ));
-                    }
-                    send(poll_core(&mut p));
+                    target_attached = attach_target(&mut p, clock, &send);
                     probe = Some(p);
                     continue;
                 }
                 // 连接别的探针或断开：先停掉共享，交回来的探针随之关闭
                 Cmd::Connect(..) | Cmd::Disconnect => {
                     drop(s.stop());
+                    target_attached = false;
                     send(Event::ShareStopped);
+                }
+                Cmd::ReconnectTarget(_) => {
+                    share = Some(s);
+                    let msg = tr(
+                        "Sharing as USB DAP; stop sharing first",
+                        "正在共享为 USB DAP，先停止共享",
+                    );
+                    send(Event::Target(Err(msg.into())));
+                    continue;
                 }
                 Cmd::PollCore => {
                     share = Some(s);
@@ -352,6 +383,7 @@ pub fn run(
                 Some(p) => {
                     match Share::start(p, Protocol::Usbip, share_listen, share_notify.clone()) {
                         Ok(s) => {
+                            target_attached = false;
                             send(Event::Sharing {
                                 attach: s.attach_hint(),
                                 device: trf!(
@@ -373,17 +405,28 @@ pub fn run(
             },
             Cmd::Connect(conn, c) => {
                 probe = None;
+                target_attached = false;
                 clock = c;
-                match open(&conn).and_then(|mut p| {
-                    let t = p.connect(c).map_err(|e| {
-                        trf!("Connecting the target failed: {e}", "连接目标失败：{e}")
-                    })?;
-                    Ok((p, t))
-                }) {
-                    Ok((mut p, t)) => {
+                let mut p = match open(&conn) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send(failed(Op::Connect, e));
+                        continue;
+                    }
+                };
+                if let Err(e) = p.vendor_info() {
+                    send(failed(
+                        Op::Connect,
+                        trf!("Connecting the probe failed: {e}", "连接探针失败：{e}"),
+                    ));
+                    continue;
+                }
+                match p.connect(c) {
+                    Ok(t) => {
+                        target_attached = true;
                         send(Event::Connected {
                             probe: p.describe(),
-                            target: t.describe(),
+                            target: Ok(t.describe()),
                         });
                         match cortex::info(&mut p) {
                             Ok(i) => send(Event::CoreInfo(i.describe())),
@@ -393,23 +436,56 @@ pub fn run(
                             ))),
                         }
                         send(poll_core(&mut p));
-                        send(wifi_status(&mut p));
-                        send(query_radio_peers(&mut p));
-                        probe = Some(p);
                     }
-                    Err(e) => send(failed(Op::Connect, e)),
+                    Err(xrdap::Error::Busy(msg)) | Err(xrdap::Error::Io(msg)) => {
+                        send(failed(
+                            Op::Connect,
+                            trf!("Connecting the target failed: {msg}", "连接目标失败：{msg}"),
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        p.disconnect();
+                        target_attached = false;
+                        send(Event::Connected {
+                            probe: p.describe(),
+                            target: Err(e.to_string()),
+                        });
+                    }
+                }
+                send(wifi_status(&mut p));
+                send(query_radio_peers(&mut p));
+                probe = Some(p);
+            }
+            Cmd::ReconnectTarget(c) => {
+                clock = c;
+                match probe.as_mut() {
+                    Some(p) => {
+                        if target_attached {
+                            p.disconnect();
+                        }
+                        target_attached = attach_target(p, clock, &send);
+                    }
+                    None => send(Event::Target(Err(not_connected().into()))),
                 }
             }
             Cmd::Disconnect => {
                 probe = None;
+                target_attached = false;
                 send(Event::Disconnected);
             }
             Cmd::Read(tag, targets) => match probe.as_mut() {
-                Some(p) => send(read_targets(p, tag, &targets)),
+                Some(p) if target_attached => send(read_targets(p, tag, &targets)),
+                Some(_) => send(failed(Op::Read, no_target())),
                 None => send(failed(Op::Read, not_connected())),
             },
             Cmd::Write(target, bytes) => match probe.as_mut() {
-                Some(p) => send(write_target(p, &target, &bytes)),
+                Some(p) if target_attached => send(write_target(p, &target, &bytes)),
+                Some(_) => send(Event::WriteDone {
+                    name: target.name,
+                    ok: false,
+                    text: no_target().into(),
+                }),
                 None => send(Event::WriteDone {
                     name: target.name,
                     ok: false,
@@ -418,12 +494,18 @@ pub fn run(
             },
             Cmd::Stop => send(Event::Stopped),
             Cmd::PollCore => {
-                if let Some(p) = probe.as_mut() {
-                    send(poll_core(p));
+                if target_attached {
+                    if let Some(p) = probe.as_mut() {
+                        send(poll_core(p));
+                    }
                 }
             }
             Cmd::Core(c) => match probe.as_mut() {
-                Some(p) => send(core_cmd(p, c)),
+                Some(p) if target_attached => send(core_cmd(p, c)),
+                Some(_) => send(Event::Core {
+                    cmd: Some(c),
+                    status: Err(no_target().into()),
+                }),
                 None => send(Event::Core {
                     cmd: Some(c),
                     status: Err(not_connected().into()),
@@ -438,6 +520,7 @@ pub fn run(
                     // 探针马上重启，这个连接不能再用
                     if wifi_apply(p, &change, &send) {
                         probe = None;
+                        target_attached = false;
                         send(Event::Disconnected);
                     }
                 }
@@ -455,10 +538,26 @@ pub fn run(
                 None => send(failed(Op::Radio, not_connected())),
             },
             Cmd::RadioSelect(slot) => match probe.as_mut() {
-                Some(p) => match p.radio_select_slot(slot) {
-                    Ok(_) => send(query_radio_peers(p)),
-                    Err(e) => send(failed(Op::Radio, e.to_string())),
-                },
+                Some(p) => {
+                    if target_attached {
+                        p.disconnect();
+                        target_attached = false;
+                    }
+                    match p.radio_select_slot(slot) {
+                        Ok((selected, has_peer)) => {
+                            if has_peer {
+                                target_attached = attach_target(p, clock, &send);
+                            } else {
+                                send(Event::Target(Err(trf!(
+                                    "Slot [{selected}] is empty",
+                                    "槽位 [{selected}] 为空"
+                                ))));
+                            }
+                            send(query_radio_peers(p));
+                        }
+                        Err(e) => send(failed(Op::Radio, e.to_string())),
+                    }
+                }
                 None => send(failed(Op::Radio, not_connected())),
             },
             Cmd::RadioSetAlias(slot, alias) => match probe.as_mut() {
@@ -470,49 +569,100 @@ pub fn run(
             },
             Cmd::RadioClear(slot) => match probe.as_mut() {
                 Some(p) => match p.radio_clear_slot(slot) {
-                    Ok(()) => send(query_radio_peers(p)),
+                    Ok(()) => {
+                        let res = p.radio_peers();
+                        if let Ok((_, ref summary, _)) = res {
+                            let active_empty =
+                                (summary.valid_mask & (1u8 << (summary.active_slot & 7))) == 0;
+                            if active_empty {
+                                if target_attached {
+                                    p.disconnect();
+                                    target_attached = false;
+                                }
+                                send(Event::Target(Err(tr(
+                                    "Active radio slot is empty",
+                                    "当前无线槽位为空",
+                                )
+                                .into())));
+                            }
+                        }
+                        send(Event::RadioPeers(
+                            res.map(|(settings, summary, slots)| RadioPanelData {
+                                settings,
+                                summary,
+                                slots,
+                            })
+                            .map_err(|e| e.to_string()),
+                        ));
+                    }
                     Err(e) => send(failed(Op::Radio, e.to_string())),
                 },
                 None => send(failed(Op::Radio, not_connected())),
             },
             Cmd::RadioPair(slot) => match probe.as_mut() {
-                Some(p) => match p.radio_pair(slot) {
-                    Ok(()) => {
-                        let deadline = std::time::Instant::now() + Duration::from_secs(12);
-                        let mut fail_msg: Option<String> = None;
-                        loop {
-                            std::thread::sleep(Duration::from_millis(150));
-                            match p.radio_settings() {
-                                Ok(st) if st.pair_state == RadioPairState::Running => {
-                                    if std::time::Instant::now() >= deadline {
-                                        fail_msg = Some(tr("Pairing timed out", "配对超时").into());
+                Some(p) => {
+                    let was_attached = target_attached;
+                    if target_attached {
+                        p.disconnect();
+                        target_attached = false;
+                    }
+                    match p.radio_pair(slot) {
+                        Ok(()) => {
+                            let deadline = std::time::Instant::now() + Duration::from_secs(12);
+                            let mut fail_msg: Option<String> = None;
+                            loop {
+                                std::thread::sleep(Duration::from_millis(150));
+                                match p.radio_settings() {
+                                    Ok(st) if st.pair_state == RadioPairState::Running => {
+                                        if std::time::Instant::now() >= deadline {
+                                            fail_msg =
+                                                Some(tr("Pairing timed out", "配对超时").into());
+                                            break;
+                                        }
+                                    }
+                                    Ok(st) if st.pair_state == RadioPairState::Done => break,
+                                    Ok(_) => {
+                                        fail_msg = Some(
+                                            tr(
+                                                "Pairing finished without finding a peer",
+                                                "配对结束，未找到对端",
+                                            )
+                                            .into(),
+                                        );
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        fail_msg = Some(e.to_string());
                                         break;
                                     }
                                 }
-                                Ok(st) if st.pair_state == RadioPairState::Done => break,
-                                Ok(_) => {
-                                    fail_msg = Some(
-                                        tr(
-                                            "Pairing finished without finding a peer",
-                                            "配对结束，未找到对端",
-                                        )
-                                        .into(),
-                                    );
-                                    break;
+                            }
+                            if let Some(msg) = fail_msg {
+                                send(failed(Op::Radio, msg));
+                                if was_attached {
+                                    send(Event::Target(Err(tr(
+                                        "Target disconnected during pairing",
+                                        "配对期间目标已断开",
+                                    )
+                                    .into())));
                                 }
-                                Err(e) => {
-                                    fail_msg = Some(e.to_string());
-                                    break;
-                                }
+                            } else {
+                                target_attached = attach_target(p, clock, &send);
+                            }
+                            send(query_radio_peers(p));
+                        }
+                        Err(e) => {
+                            send(failed(Op::Radio, e.to_string()));
+                            if was_attached {
+                                send(Event::Target(Err(tr(
+                                    "Target disconnected while starting pairing",
+                                    "开始配对时目标已断开",
+                                )
+                                .into())));
                             }
                         }
-                        if let Some(msg) = fail_msg {
-                            send(failed(Op::Radio, msg));
-                        }
-                        send(query_radio_peers(p));
                     }
-                    Err(e) => send(failed(Op::Radio, e.to_string())),
-                },
+                }
                 None => send(failed(Op::Radio, not_connected())),
             },
             Cmd::Start {
@@ -525,6 +675,10 @@ pub fn run(
                     send(failed(Op::Sample, not_connected()));
                     continue;
                 };
+                if !target_attached {
+                    send(failed(Op::Sample, no_target()));
+                    continue;
+                }
                 let vars = targets
                     .iter()
                     .zip(&divs)
@@ -737,6 +891,102 @@ mod tests {
             &ev_rx,
             |e| matches!(e, Event::Failed { op: Op::Connect, msg } if msg.contains("探针正在采样")),
         );
+        drop(cmd_tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn connect_succeeds_without_target_and_reconnect_attaches() {
+        let sim = xrdap_sim::Sim::new();
+        sim.set_target_present(false);
+        let (cmd_tx, cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        let worker = std::thread::spawn(move || run(cmd_rx, ev_tx, || {}, "127.0.0.1:0"));
+        let spec = sim.serve_tcp().to_string();
+        cmd_tx
+            .send(Cmd::Connect(Conn { spec, baud: None }, 4_000_000))
+            .unwrap();
+        assert!(matches!(
+            next(&ev_rx, |e| matches!(e, Event::Connected { .. })),
+            Event::Connected { target: Err(_), .. }
+        ));
+        next(&ev_rx, |e| matches!(e, Event::WifiStatus(Ok(_))));
+
+        cmd_tx.send(Cmd::WifiStatus).unwrap();
+        next(&ev_rx, |e| matches!(e, Event::WifiStatus(Ok(_))));
+
+        sim.set_target_present(true);
+        cmd_tx.send(Cmd::ReconnectTarget(4_000_000)).unwrap();
+        assert!(matches!(
+            next(&ev_rx, |e| matches!(e, Event::Target(_))),
+            Event::Target(Ok(t)) if t.contains("DPIDR")
+        ));
+        next(&ev_rx, |e| matches!(e, Event::CoreInfo(_)));
+        next(&ev_rx, |e| {
+            matches!(
+                e,
+                Event::Core {
+                    cmd: None,
+                    status: Ok(_)
+                }
+            )
+        });
+        drop(cmd_tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn radio_select_reconnects_target_on_new_slot() {
+        let sim = xrdap_sim::Sim::new();
+        let mut slot_has_target = [false; 8];
+        slot_has_target[1] = true;
+        sim.enable_radio_slots(0, 0b0000_0011, slot_has_target);
+        let (cmd_tx, cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        let worker = std::thread::spawn(move || run(cmd_rx, ev_tx, || {}, "127.0.0.1:0"));
+        let spec = sim.serve_tcp().to_string();
+        cmd_tx
+            .send(Cmd::Connect(Conn { spec, baud: None }, 4_000_000))
+            .unwrap();
+        assert!(matches!(
+            next(&ev_rx, |e| matches!(e, Event::Connected { .. })),
+            Event::Connected { target: Err(_), .. }
+        ));
+        assert!(matches!(
+            next(&ev_rx, |e| matches!(e, Event::RadioPeers(_))),
+            Event::RadioPeers(Ok(d)) if d.summary.active_slot == 0
+        ));
+
+        cmd_tx.send(Cmd::RadioSelect(1)).unwrap();
+        assert!(matches!(
+            next(&ev_rx, |e| matches!(e, Event::Target(_))),
+            Event::Target(Ok(t)) if t.contains("DPIDR")
+        ));
+        next(&ev_rx, |e| matches!(e, Event::CoreInfo(_)));
+        next(&ev_rx, |e| {
+            matches!(
+                e,
+                Event::Core {
+                    cmd: None,
+                    status: Ok(_)
+                }
+            )
+        });
+        assert!(matches!(
+            next(&ev_rx, |e| matches!(e, Event::RadioPeers(_))),
+            Event::RadioPeers(Ok(d)) if d.summary.active_slot == 1
+        ));
+
+        cmd_tx.send(Cmd::RadioSelect(2)).unwrap();
+        assert!(matches!(
+            next(&ev_rx, |e| matches!(e, Event::Target(_))),
+            Event::Target(Err(_))
+        ));
+        assert!(matches!(
+            next(&ev_rx, |e| matches!(e, Event::RadioPeers(_))),
+            Event::RadioPeers(Ok(d)) if d.summary.active_slot == 2
+        ));
+
         drop(cmd_tx);
         worker.join().unwrap();
     }
