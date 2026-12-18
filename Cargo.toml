@@ -3,7 +3,7 @@ resolver = "2"
 members = ["xrdap", "xrdap-tool", "xrdap-sim", "xrdap-ffi"]
 
 [workspace.package]
-version = "0.6.4"
+version = "0.7.0"
 edition = "2021"
 license = "Apache-2.0"
 
