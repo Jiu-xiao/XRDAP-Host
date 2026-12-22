@@ -14,6 +14,32 @@ use super::{CliResult, ProbeOpts};
 
 #[derive(Subcommand, Debug)]
 pub enum RadioCmd {
+    #[command(about=tr("Inspect or persist a USB route (host requires alias or slot and MAC)", "查看或保存 USB 路由，host 指定别名或槽位和 MAC"))]
+    Route {
+        #[command(flatten)]
+        probe: ProbeOpts,
+        #[arg(value_parser=["local","host","remote","auto"])]
+        mode: Option<String>,
+        #[arg(long, value_parser=clap::value_parser!(u8).range(0..8))]
+        slot: Option<u8>,
+        #[arg(long)]
+        mac: Option<String>,
+        /// Exact, unique paired alias on this USB probe.
+        #[arg(long, conflicts_with = "slot")]
+        alias: Option<String>,
+        /// Expected eight-digit hexadecimal pairing link ID.
+        #[arg(long)]
+        link: Option<String>,
+    },
+    #[command(about=tr("Read or save button cycle policy","查看或保存短按切换模式"))]
+    Cycle {
+        #[command(flatten)]
+        probe: ProbeOpts,
+        #[arg(value_parser=["paired","all","limit"])]
+        mode: Option<String>,
+        #[arg(value_parser=clap::value_parser!(u8).range(1..=8),required_if_eq("mode","limit"))]
+        limit: Option<u8>,
+    },
     #[command(
         about = tr(
             "Show radio settings and the 8 peer slots",
@@ -138,7 +164,9 @@ pub struct RadioClearArgs {
 impl RadioCmd {
     pub fn probe_opts(&self) -> &ProbeOpts {
         match self {
-            RadioCmd::Status { probe }
+            RadioCmd::Route { probe, .. }
+            | RadioCmd::Cycle { probe, .. }
+            | RadioCmd::Status { probe }
             | RadioCmd::Scan { probe }
             | RadioCmd::Select { probe, .. }
             | RadioCmd::Alias { probe, .. }
@@ -227,17 +255,173 @@ fn resolve_slot_target(target: &str, slots: &[RadioPeerSlot]) -> Option<u8> {
     let trimmed = target.trim();
     if let Ok(idx) = trimmed.parse::<u8>() {
         if idx < control::RADIO_MAX_SLOTS {
-            return Some(idx);
+            return (!slots.iter().any(|s| s.alias == trimmed)).then_some(idx);
         }
     }
-    slots
-        .iter()
-        .find(|s| !s.alias.is_empty() && s.alias == trimmed)
-        .map(|s| s.slot)
+    unique_alias(trimmed, slots).map(|s| s.slot)
+}
+
+fn unique_alias<'a>(name: &str, slots: &'a [RadioPeerSlot]) -> Option<&'a RadioPeerSlot> {
+    if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+        return None;
+    }
+    let mut matches = slots.iter().filter(|s| s.alias == name);
+    let first = matches.next()?;
+    (first.valid && matches.next().is_none()).then_some(first)
 }
 
 pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliResult {
     match op {
+        RadioCmd::Route {
+            mode,
+            slot,
+            mac,
+            alias,
+            link,
+            probe: opts,
+        } => {
+            use control::RadioRoleSetting as Role;
+            let (mut settings, mut summary, mut peers) = probe.radio_peers()?;
+            if mode.as_deref() != Some("host") && (alias.is_some() || link.is_some()) {
+                return Err("Alias and link require host mode".into());
+            }
+            let selected = if let Some(name) = alias {
+                let serial = opts
+                    .probe
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("usb:XRobot-XRDAP-"));
+                if !serial
+                    .is_some_and(|s| s.len() == 12 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                {
+                    return Err("Alias requires -p usb:XRobot-XRDAP-<full MAC>".into());
+                }
+                let peer =
+                    unique_alias(name, &peers).ok_or("Missing, empty or ambiguous paired alias")?;
+                if mac
+                    .as_ref()
+                    .is_some_and(|m| !peer.short_uid().eq_ignore_ascii_case(m))
+                {
+                    return Err("Alias MAC mismatch".into());
+                }
+                Some((peer.slot, peer.short_uid()))
+            } else {
+                None
+            };
+            let slot = selected.as_ref().map(|s| s.0).or(*slot);
+            let mac = selected.as_ref().map(|s| &s.1).or(mac.as_ref());
+            let expected = peers
+                .iter()
+                .find(|p| Some(p.slot) == slot && p.valid)
+                .map(|p| (p.peer_uid, p.link_id));
+            if link.as_ref().is_some_and(|id| {
+                !expected.is_some_and(|(_, n)| format!("{n:08X}").eq_ignore_ascii_case(id))
+            }) {
+                return Err("Pairing link mismatch".into());
+            }
+            let requested = match (mode.as_deref(), &slot, mac) {
+                (Some("remote"), None, None) => Some(Role::Remote),
+                (None, None, None) => None,
+                (Some("auto"), None, None) => Some(Role::Auto),
+                (Some("local"), None, None) => Some(Role::Local),
+                (Some("host"), Some(i), Some(uid))
+                    if !settings.safe_mode
+                        && peers.iter().any(|p| {
+                            p.valid && p.slot == *i && p.short_uid().eq_ignore_ascii_case(uid)
+                        }) =>
+                {
+                    Some(Role::Host)
+                }
+                _ => return Err("Invalid route, unsafe mode or peer mismatch".into()),
+            };
+            if let Some(role) = requested {
+                if settings.pair_state == RadioPairState::Running {
+                    return Err("Pairing in progress".into());
+                }
+                if let Some(i) = &slot {
+                    let peer = peers
+                        .iter()
+                        .find(|p| p.slot == *i && p.valid)
+                        .ok_or("Missing peer slot")?;
+                    if summary.active_slot != *i && probe.radio_select_checked(peer)? != (*i, true)
+                    {
+                        return Err("Slot change failed".into());
+                    }
+                }
+                if settings.role_setting != role {
+                    let ack = probe.control(&[control::OP_RADIO_SET_ROLE, role as u8])?;
+                    control::parse_radio_simple_ack(control::OP_RADIO_SET_ROLE, &ack)?;
+                }
+                (settings, summary, peers) = probe.radio_peers()?;
+                if settings.role_setting != role || slot.is_some_and(|i| summary.active_slot != i) {
+                    return Err("Route readback failed".into());
+                }
+            }
+            let active = peers
+                .iter()
+                .find(|p| p.slot == summary.active_slot)
+                .ok_or("Missing active slot")?;
+            if requested.is_some()
+                && (settings.pair_state == RadioPairState::Running
+                    || expected.is_some_and(|id| id != (active.peer_uid, active.link_id))
+                    || alias
+                        .as_ref()
+                        .is_some_and(|name| unique_alias(name, &peers).map(|p| p.slot) != slot))
+            {
+                return Err("Route identity changed during selection".into());
+            }
+            if settings.role_setting == Role::Local && settings.role != control::RadioRole::Local {
+                return Err("LOCAL role override detected".into());
+            }
+            if settings.role_setting == Role::Host
+                && (settings.role != control::RadioRole::Host
+                    || settings.safe_mode
+                    || !settings.paired
+                    || !active.valid
+                    || active.peer_uid != settings.peer_uid
+                    || active.link_id != settings.link_id
+                    || mac
+                        .as_ref()
+                        .is_some_and(|m| !active.short_uid().eq_ignore_ascii_case(m)))
+            {
+                return Err("HOST peer mismatch or unavailable".into());
+            }
+            writeln!(
+                out,
+                "route {} {} {}",
+                settings.role_setting.text(),
+                summary.active_slot,
+                settings.pair_state as u8
+            )?;
+            for peer in peers.iter().filter(|p| p.valid) {
+                writeln!(
+                    out,
+                    "peer {} {} {:08X}",
+                    peer.slot,
+                    peer.short_uid(),
+                    peer.link_id
+                )?;
+            }
+        }
+        RadioCmd::Cycle { mode, limit, .. } => {
+            let unsupported = tr("Unsupported firmware", "当前固件不支持切换模式");
+            let current = probe.radio_cycle(None)?.ok_or(unsupported)?;
+            let (m, n) = match (mode.as_deref(), limit) {
+                (None, None) => current,
+                (Some("paired"), None) => probe
+                    .radio_cycle(Some((0, current.1)))?
+                    .ok_or(unsupported)?,
+                (Some("all"), None) => probe
+                    .radio_cycle(Some((1, current.1)))?
+                    .ok_or(unsupported)?,
+                (Some("limit"), Some(n)) => probe.radio_cycle(Some((2, *n)))?.ok_or(unsupported)?,
+                _ => return Err("cycle [paired | all | limit 1..8]".into()),
+            };
+            match m {
+                0 => writeln!(out, "paired")?,
+                1 => writeln!(out, "all")?,
+                _ => writeln!(out, "limit {n}")?,
+            }
+        }
         RadioCmd::Status { .. } => {
             let settings = probe.radio_settings()?;
             match probe.radio_peers() {
@@ -295,7 +479,11 @@ pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliRe
                 )
                 .into());
             };
-            let (active, valid) = probe.radio_select_slot(slot_idx)?;
+            let expected = slots
+                .iter()
+                .find(|p| p.slot == slot_idx)
+                .ok_or("Missing peer slot")?;
+            let (active, valid) = probe.radio_select_checked(expected)?;
             writeln!(
                 out,
                 "{}",
@@ -439,6 +627,15 @@ mod tests {
         assert_eq!(resolve_slot_target("missing", &slots), None);
         assert_eq!(resolve_slot_target("8", &slots), None);
 
+        let mut duplicate = slots.clone();
+        duplicate[1].alias = "0".into();
+        assert_eq!(resolve_slot_target("0", &duplicate), None);
+        duplicate[1].alias = "stm32g4".into();
+        assert!(unique_alias("stm32g4", &duplicate).is_none());
+        duplicate[0].valid = false;
+        assert!(unique_alias("stm32g4", &duplicate).is_none());
+        assert!(unique_alias("stm32g4", &duplicate[..1]).is_none());
+        assert!(unique_alias("", &slots).is_none());
         s0.rssi = Some(-51);
         let text = format_peer_table(
             &RadioSettings {

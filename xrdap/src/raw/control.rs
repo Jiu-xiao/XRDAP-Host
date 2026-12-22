@@ -18,6 +18,8 @@ use crate::{trf, Error, Result};
 
 /// 控制口操作码：读取 RadioLink 设置（`Radio::Op::kSettings`）。
 pub const OP_RADIO_SETTINGS: u8 = 0x13;
+/// Persist the radio routing role (AUTO, LOCAL, HOST or REMOTE).
+pub const OP_RADIO_SET_ROLE: u8 = 0x14;
 /// 控制口操作码：忘掉当前槽位配对（`Radio::Op::kUnpair`）。
 pub const OP_RADIO_UNPAIR: u8 = 0x16;
 /// 控制口操作码：开始配对（`Radio::Op::kPair`，多槽探针可附带目标槽位）。
@@ -32,6 +34,8 @@ pub const OP_RADIO_SET_ALIAS: u8 = 0x23;
 pub const OP_RADIO_CLEAR_SLOT: u8 = 0x24;
 /// 控制口操作码：对所有已配对槽位执行无破坏性在线与 RSSI 扫描（`Radio::Op::kScanPeers`）。
 pub const OP_RADIO_SCAN_PEERS: u8 = 0x25;
+/// Lite multi-slot extension. Mode 0 paired, 1 all, 2 bounded.
+pub const OP_RADIO_CYCLE: u8 = 0x26;
 
 /// 控制口操作码：经无线链路转发一个控制请求到远端探针（`Radio::Op::kForward`）。
 ///
@@ -861,6 +865,15 @@ pub struct RadioPeerSlot {
 }
 
 impl RadioPeerSlot {
+    /// Ignore only transient presence, RSSI and selection changes.
+    pub fn same_binding(&self, other: &Self) -> bool {
+        self.slot == other.slot
+            && self.valid == other.valid
+            && self.link_id == other.link_id
+            && self.peer_uid == other.peer_uid
+            && self.alias == other.alias
+    }
+
     /// 前 6 字节 MAC（12 位大写十六进制），与探针序列号前缀一致。
     pub fn short_uid(&self) -> String {
         if !self.valid {

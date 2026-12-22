@@ -10,6 +10,7 @@ use xrdap::dap::Probe;
 use xrdap::expr::Target;
 use xrdap::lang::tr;
 use xrdap::open::{self, OpenOptions};
+use xrdap::raw::control::{self, RadioRoleSetting};
 use xrdap::share::{Event as ShareEvent, Protocol, Share};
 use xrdap::trf;
 use xrdap::watch::{HostFrame, Sampler, Stats, Var};
@@ -53,8 +54,10 @@ pub enum Cmd {
     WifiApply(WifiChange),
     RadioRefresh,
     RadioScan,
-    RadioSelect(u8),
-    RadioSetAlias(u8, String),
+    RadioCycle(u8, u8),
+    RadioSelect(RadioPeerSlot),
+    RadioRoute(RadioRoleSetting, RadioPeerSlot),
+    RadioSetAlias(RadioPeerSlot, String),
     RadioClear(Option<u8>),
     RadioPair(Option<u8>),
 }
@@ -63,6 +66,7 @@ pub enum Cmd {
 pub struct RadioPanelData {
     pub settings: RadioSettings,
     pub summary: RadioPeerSummary,
+    pub cycle: Result<Option<(u8, u8)>, String>,
     pub slots: Vec<RadioPeerSlot>,
 }
 
@@ -218,9 +222,56 @@ fn wifi_status(probe: &mut Probe) -> Event {
     Event::WifiStatus(probe.wifi_status().map_err(|e| e.to_string()))
 }
 
+fn set_radio_route(
+    probe: &mut Probe,
+    role: RadioRoleSetting,
+    expected: &RadioPeerSlot,
+) -> Result<(), String> {
+    let verify = |probe: &mut Probe, readback: bool| -> Result<(), String> {
+        let (settings, summary, slots) = probe.radio_peers().map_err(|e| e.to_string())?;
+        if settings.pair_state == RadioPairState::Running
+            || (readback && settings.role_setting != role)
+            || summary.active_slot != expected.slot
+            || !slots.iter().any(|p| {
+                p.slot == expected.slot
+                    && p.valid == expected.valid
+                    && p.peer_uid == expected.peer_uid
+                    && p.link_id == expected.link_id
+                    && p.alias == expected.alias
+            })
+            || (role == RadioRoleSetting::Host
+                && (!expected.valid
+                    || settings.safe_mode
+                    || (readback
+                        && (!settings.paired
+                            || settings.role != control::RadioRole::Host
+                            || settings.peer_uid != expected.peer_uid
+                            || settings.link_id != expected.link_id))))
+            || (readback
+                && role == RadioRoleSetting::Local
+                && settings.role != control::RadioRole::Local)
+        {
+            return Err(tr(
+                "Route or peer changed. Refresh the slots.",
+                "路由或对端已改变，请刷新槽位",
+            )
+            .into());
+        }
+        Ok(())
+    };
+    verify(probe, false)?;
+    let op = control::OP_RADIO_SET_ROLE;
+    let ack = probe
+        .control(&[op, role as u8])
+        .map_err(|e| e.to_string())?;
+    control::parse_radio_simple_ack(op, &ack).map_err(|e| e.to_string())?;
+    verify(probe, true)
+}
+
 fn query_radio_peers(probe: &mut Probe) -> Event {
     let res = match probe.radio_peers() {
         Ok((settings, summary, slots)) => Ok(RadioPanelData {
+            cycle: probe.radio_cycle(None).map_err(|e| e.to_string()),
             settings,
             summary,
             slots,
@@ -370,7 +421,9 @@ pub fn run(
                         Cmd::WifiStatus | Cmd::WifiApply(_) => failed(Op::Wifi, msg),
                         Cmd::RadioRefresh
                         | Cmd::RadioScan
+                        | Cmd::RadioCycle(..)
                         | Cmd::RadioSelect(_)
+                        | Cmd::RadioRoute(..)
                         | Cmd::RadioSetAlias(..)
                         | Cmd::RadioClear(_)
                         | Cmd::RadioPair(_) => failed(Op::Radio, msg),
@@ -558,13 +611,48 @@ pub fn run(
                 }
                 None => send(failed(Op::Radio, not_connected())),
             },
+            Cmd::RadioCycle(mode, limit) => match probe.as_mut() {
+                Some(p) => match p.radio_cycle(Some((mode, limit))) {
+                    Ok(Some(_)) => send(query_radio_peers(p)),
+                    Ok(None) => send(failed(
+                        Op::Radio,
+                        tr("Unsupported firmware", "固件不支持切换设置"),
+                    )),
+                    Err(e) => send(failed(Op::Radio, e.to_string())),
+                },
+                None => send(failed(Op::Radio, not_connected())),
+            },
+            Cmd::RadioRoute(role, expected) => match probe.as_mut() {
+                Some(p) => {
+                    if target_attached {
+                        p.disconnect();
+                        target_attached = false;
+                    }
+                    match set_radio_route(p, role, &expected) {
+                        Ok(())
+                            if matches!(role, RadioRoleSetting::Local | RadioRoleSetting::Host) =>
+                        {
+                            target_attached = attach_target(p, clock, &send);
+                        }
+                        Ok(()) => send(Event::Target(Err(
+                            tr("Target detached", "已断开目标").into()
+                        ))),
+                        Err(e) => {
+                            send(Event::Target(Err(e.clone())));
+                            send(failed(Op::Radio, e));
+                        }
+                    }
+                    send(query_radio_peers(p));
+                }
+                None => send(failed(Op::Radio, not_connected())),
+            },
             Cmd::RadioSelect(slot) => match probe.as_mut() {
                 Some(p) => {
                     if target_attached {
                         p.disconnect();
                         target_attached = false;
                     }
-                    match p.radio_select_slot(slot) {
+                    match p.radio_select_checked(&slot) {
                         Ok((selected, has_peer)) => {
                             if has_peer {
                                 target_attached = attach_target(p, clock, &send);
@@ -576,13 +664,16 @@ pub fn run(
                             }
                             send(query_radio_peers(p));
                         }
-                        Err(e) => send(failed(Op::Radio, e.to_string())),
+                        Err(e) => {
+                            send(Event::Target(Err(e.to_string())));
+                            send(failed(Op::Radio, e.to_string()));
+                        }
                     }
                 }
                 None => send(failed(Op::Radio, not_connected())),
             },
             Cmd::RadioSetAlias(slot, alias) => match probe.as_mut() {
-                Some(p) => match p.radio_set_alias(slot, &alias) {
+                Some(p) => match p.radio_set_alias_checked(&slot, &alias) {
                     Ok(()) => send(query_radio_peers(p)),
                     Err(e) => send(failed(Op::Radio, e.to_string())),
                 },
@@ -609,6 +700,7 @@ pub fn run(
                         }
                         send(Event::RadioPeers(
                             res.map(|(settings, summary, slots)| RadioPanelData {
+                                cycle: p.radio_cycle(None).map_err(|e| e.to_string()),
                                 settings,
                                 summary,
                                 slots,
@@ -996,7 +1088,27 @@ mod tests {
             Event::RadioPeers(Ok(d)) if d.summary.active_slot == 0
         ));
 
-        cmd_tx.send(Cmd::RadioSelect(1)).unwrap();
+        cmd_tx.send(Cmd::RadioCycle(2, 3)).unwrap();
+        assert!(matches!(
+            next(&ev_rx, |e| matches!(e, Event::RadioPeers(_))),
+            Event::RadioPeers(Ok(d)) if d.cycle==Ok(Some((2,3))) && d.summary.active_slot==0
+        ));
+        cmd_tx.send(Cmd::RadioRefresh).unwrap();
+        let Event::RadioPeers(Ok(snapshot)) = next(&ev_rx, |e| matches!(e, Event::RadioPeers(_)))
+        else {
+            panic!("missing peers")
+        };
+        let mut stale = snapshot.slots[1].clone();
+        stale.link_id ^= 1;
+        cmd_tx
+            .send(Cmd::RadioSetAlias(stale.clone(), "test".into()))
+            .unwrap();
+        next(&ev_rx, |e| matches!(e, Event::Failed { op: Op::Radio, .. }));
+        cmd_tx.send(Cmd::RadioSelect(stale)).unwrap();
+        next(&ev_rx, |e| matches!(e, Event::Failed { .. }));
+        cmd_tx
+            .send(Cmd::RadioSelect(snapshot.slots[1].clone()))
+            .unwrap();
         assert!(matches!(
             next(&ev_rx, |e| matches!(e, Event::Target(_))),
             Event::Target(Ok(t)) if t.contains("DPIDR")
@@ -1016,7 +1128,9 @@ mod tests {
             Event::RadioPeers(Ok(d)) if d.summary.active_slot == 1
         ));
 
-        cmd_tx.send(Cmd::RadioSelect(2)).unwrap();
+        cmd_tx
+            .send(Cmd::RadioSelect(snapshot.slots[2].clone()))
+            .unwrap();
         assert!(matches!(
             next(&ev_rx, |e| matches!(e, Event::Target(_))),
             Event::Target(Err(_))

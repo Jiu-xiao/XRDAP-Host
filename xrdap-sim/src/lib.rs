@@ -138,6 +138,7 @@ enum RemotePeer {
 /// 模拟 1 对多无线配对槽位。
 #[derive(Clone)]
 struct SimRadioSlots {
+    cycle: (u8, u8),
     active_slot: u8,
     valid_mask: u8,
     online_mask: u8,
@@ -395,6 +396,7 @@ impl Sim {
         st.target_present =
             (valid_mask & (1 << active)) != 0 && slot_has_target[usize::from(active)];
         st.radio_slots = Some(SimRadioSlots {
+            cycle: (0, 8),
             active_slot: active,
             valid_mask,
             online_mask,
@@ -645,6 +647,17 @@ impl State {
             }
             OP_DIAG => self.handle_diag(req),
             OP_UART_CONFIG => self.handle_uart_config(req),
+            xrdap::raw::control::OP_RADIO_CYCLE => {
+                let Some(rs) = self.radio_slots.as_mut() else {
+                    return vec![op, CONTROL_UNSUPPORTED];
+                };
+                match req {
+                    [_] => {}
+                    [_, m @ 0..=2, n @ 1..=8] => rs.cycle = (*m, *n),
+                    _ => return vec![op, STATUS_BAD_REQUEST],
+                }
+                vec![op, 0, rs.cycle.0, rs.cycle.1]
+            }
             OP_RADIO_SETTINGS => self.handle_radio_settings(req),
             OP_RADIO_PEERS => self.handle_radio_peers(req),
             OP_RADIO_SELECT_SLOT => self.handle_radio_select_slot(req),

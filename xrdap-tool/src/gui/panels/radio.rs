@@ -1,4 +1,4 @@
-//! 探针的 1 对多无线配对槽位面板（仅 RMLINK-S3 支持；普通 1:1 或 Wi-Fi 探针自动收起）。
+//! 探针的 1 对多无线配对槽位面板（RMLINK-S3 和 Lite 多槽固件支持；普通 1:1 或 Wi-Fi 探针自动收起）。
 
 use eframe::egui::{self, Color32, RichText};
 use xrdap::lang::tr;
@@ -60,6 +60,40 @@ impl App {
                     );
                     let disabled = self.radio_busy || self.sampling;
                     ui.add_enabled_ui(!disabled, |ui| {
+                        use xrdap::raw::control::RadioRoleSetting as Role;
+                        if let Some(active) = data.slots.iter().find(|s| s.slot == data.summary.active_slot) {
+                            ui.horizontal_wrapped(|ui| {
+                                for (role, label) in [(Role::Local,tr("Wired","本地有线")), (Role::Host,tr("Wireless host","无线主机")), (Role::Remote,tr("Remote","无线从机")), (Role::Auto,"AUTO")] {
+                                    if ui.add_enabled(role != data.settings.role_setting && (role != Role::Host || active.valid), egui::Button::new(label)).clicked() {
+                                        cmd = Some(Cmd::RadioRoute(role,active.clone()));
+                                    }
+                                }
+                            });
+                        }
+                        match &data.cycle {
+                            Ok(Some((mode,limit))) => {
+                                let mut selected=*mode;
+                                let mut upper=*limit;
+                                let labels=[tr("Paired only","仅已配对槽位"),tr("All slots","全部槽位"),tr("Custom limit","自定义上限")];
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(tr("Short press","短按切换"));
+                                    egui::ComboBox::from_id_salt("cycle-mode").selected_text(labels[selected as usize]).show_ui(ui,|ui|{
+                                        for (i,label) in labels.iter().enumerate(){
+                                            ui.selectable_value(&mut selected,i as u8,*label);
+                                        }
+                                    });
+                                    if selected==2 {
+                                        egui::ComboBox::from_id_salt("cycle-limit").width(82.0).selected_text(format!("ID 1–{upper}")).show_ui(ui, |ui| {
+                                            for n in 1..=8 {ui.selectable_value(&mut upper,n,format!("ID 1–{n}"));}
+                                        });
+                                    }
+                                });
+                                ui.weak(tr("Auto-saved. Select an empty slot below to pair.","自动保存到探针。新增配对请在下方选择空槽。"));
+                                if (selected,upper)!=(*mode,*limit){cmd=Some(Cmd::RadioCycle(selected,upper));}
+                            }
+                            Ok(None)=>{},
+                            Err(e)=>{ui.weak(e);},
+                        }
                         ui.horizontal(|ui| {
                             if ui
                                 .button(tr("Scan online", "扫描在线"))
@@ -119,7 +153,7 @@ impl App {
                                         .clicked()
                                         && !slot.active
                                     {
-                                        cmd = Some(Cmd::RadioSelect(idx));
+                                        cmd = Some(Cmd::RadioSelect(slot.clone()));
                                     }
 
                                     let edit = &mut self.radio_aliases[usize::from(idx) & 7];
@@ -132,7 +166,7 @@ impl App {
                                         resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                     if enter_save || (*edit != slot.alias && ui.small_button(tr("Set", "改名")).clicked())
                                     {
-                                        cmd = Some(Cmd::RadioSetAlias(idx, edit.clone()));
+                                        cmd = Some(Cmd::RadioSetAlias(slot.clone(), edit.clone()));
                                     }
 
                                     let info = if !slot.valid {

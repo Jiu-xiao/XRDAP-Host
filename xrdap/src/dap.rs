@@ -858,10 +858,10 @@ impl Probe {
     // -------------------------------------------------------------- 控制口（0x30/0x40/0x41）
 
     /// 经控制口发一个请求（`op + 载荷`），返回应答（`op + 状态 + 载荷`）。
-    /// 只有探针的 INFO 报告支持控制口（功能位 bit5）时才会发送。
+    /// USB XR-DAP 的本地路由走 EP0，其余操作仍检查 INFO 功能位 bit5。
     ///
     /// Send a control port request (`op + payload`) and return its answer (`op + status + payload`).
-    /// Sent only when INFO reports control port support (feature bit 5).
+    /// Local USB XR-DAP routing uses EP0. Other requests require INFO feature bit 5.
     pub fn control(&mut self, request: &[u8]) -> Result<Vec<u8>> {
         if request.is_empty() {
             return Err(Error::usage(tr(
@@ -869,11 +869,32 @@ impl Probe {
                 "控制口请求不能是空的",
             )));
         }
-        let has_control = self
-            .vendor_info()
-            .map(|info| info.features & FEATURE_CONTROL != 0)
-            .unwrap_or(false);
-        if !has_control {
+        // Forced HOST forwards DAP INFO to the peer. Local route recovery must
+        // still work when that peer is offline. Validate local settings before
+        // sending any route mutation, without retrying the mutation itself.
+        let local_route = matches!(
+            request[0],
+            control::OP_RADIO_SETTINGS
+                | control::OP_RADIO_PEERS
+                | control::OP_RADIO_SCAN_PEERS
+                | control::OP_DIAG
+                | control::OP_RADIO_SELECT_SLOT
+                | control::OP_RADIO_SET_ROLE
+        ) && self.t.describe().starts_with("USB XRobot-XRDAP-");
+        if local_route
+            && matches!(
+                request[0],
+                control::OP_RADIO_SELECT_SLOT | control::OP_RADIO_SET_ROLE
+            )
+        {
+            self.radio_settings()?;
+        }
+        if !local_route
+            && !self
+                .vendor_info()
+                .map(|info| info.features & FEATURE_CONTROL != 0)
+                .unwrap_or(false)
+        {
             return Err(Error::protocol(tr(
                 "The probe firmware does not support the control port",
                 "探针固件不支持控制口",
@@ -950,6 +971,38 @@ impl Probe {
 
     // -------------------------------------------------------------- 无线 1 对多（0x13..0x25）
 
+    /// Read or set the local button policy. Older probes return None.
+    pub fn radio_cycle(&mut self, set: Option<(u8, u8)>) -> Result<Option<(u8, u8)>> {
+        let op = control::OP_RADIO_CYCLE;
+        let mut req = vec![op];
+        if let Some((mode, limit)) = set {
+            if mode > 2 || !(1..=8).contains(&limit) {
+                return Err(Error::usage(tr("Invalid mode or limit", "模式或上限无效")));
+            }
+            req.extend([mode, limit]);
+        }
+        let reply = self.control(&req)?;
+        if reply == [op, control::STATUS_UNSUPPORTED] {
+            return Ok(None);
+        }
+        match reply.as_slice() {
+            [code, 0, mode, limit] if *code == op && *mode <= 2 && (1..=8).contains(limit) => {
+                let current = (*mode, *limit);
+                if set.is_some_and(|requested| requested != current) {
+                    return Err(Error::protocol(tr(
+                        "Cycle settings not saved",
+                        "切换设置未保存",
+                    )));
+                }
+                Ok(Some(current))
+            }
+            _ => Err(Error::protocol(trf!(
+                "Invalid cycle response: {reply:02X?}",
+                "切换设置请求失败：{reply:02X?}"
+            ))),
+        }
+    }
+
     pub fn radio_settings(&mut self) -> Result<RadioSettings> {
         let resp = self.control(&control::radio_settings_request())?;
         control::parse_radio_settings(&resp)
@@ -988,10 +1041,89 @@ impl Probe {
         control::parse_radio_select_slot(&resp)
     }
 
+    /// Check the displayed binding again before switching and verify the resulting route.
+    pub fn radio_select_checked(&mut self, expected: &RadioPeerSlot) -> Result<(u8, bool)> {
+        let (before, _, peers) = self.radio_peers()?;
+        if before.pair_state == control::RadioPairState::Running
+            || !peers.iter().any(|p| p.same_binding(expected))
+        {
+            return Err(Error::usage(tr(
+                "Peer changed. Refresh the slots.",
+                "对端已改变，请刷新槽位",
+            )));
+        }
+        let ack = self.radio_select_slot(expected.slot)?;
+        let (after, summary, peers) = self.radio_peers()?;
+        if ack != (expected.slot, expected.valid)
+            || summary.active_slot != expected.slot
+            || after.role_setting != before.role_setting
+            || after.pair_state == control::RadioPairState::Running
+            || !peers.iter().any(|p| p.same_binding(expected))
+        {
+            return Err(Error::usage(tr("Slot readback mismatch", "槽位回读不一致")));
+        }
+        Ok(ack)
+    }
+
     pub fn radio_set_alias(&mut self, slot: u8, alias: &str) -> Result<()> {
+        self.set_slot_name(slot, alias, None)
+    }
+
+    /// Reject edits made against a stale pairing table.
+    pub fn radio_set_alias_checked(&mut self, expected: &RadioPeerSlot, alias: &str) -> Result<()> {
+        self.set_slot_name(expected.slot, alias, Some(expected))
+    }
+
+    fn set_slot_name(
+        &mut self,
+        slot: u8,
+        alias: &str,
+        expected: Option<&RadioPeerSlot>,
+    ) -> Result<()> {
         let req = control::radio_set_alias_request(slot, alias)?;
+        let (status, _, peers) = self.radio_peers()?;
+        if status.pair_state == control::RadioPairState::Running
+            || expected.is_some_and(|old| !peers.iter().any(|p| p.same_binding(old)))
+        {
+            return Err(Error::usage(tr(
+                "Peer changed. Refresh the slots.",
+                "对端已改变，请刷新槽位",
+            )));
+        }
+        if !alias.is_empty()
+            && (alias.trim() != alias
+                || alias.starts_with('-')
+                || alias.chars().any(char::is_control)
+                || alias
+                    .parse::<u8>()
+                    .is_ok_and(|n| n < control::RADIO_MAX_SLOTS)
+                || peers.iter().any(|p| p.slot != slot && p.alias == alias))
+        {
+            return Err(Error::usage(tr(
+                "Invalid or duplicate alias",
+                "别名无效或重复",
+            )));
+        }
+        let previous = peers
+            .iter()
+            .find(|p| p.slot == slot)
+            .ok_or_else(|| Error::usage("Missing peer slot"))?;
         let resp = self.control(&req)?;
-        control::parse_radio_simple_ack(control::OP_RADIO_SET_ALIAS, &resp)
+        control::parse_radio_simple_ack(control::OP_RADIO_SET_ALIAS, &resp)?;
+        let (_, _, after) = self.radio_peers()?;
+        if !after.iter().any(|p| {
+            p.slot == slot
+                && p.valid == previous.valid
+                && p.peer_uid == previous.peer_uid
+                && p.link_id == previous.link_id
+                && p.alias == alias
+        }) {
+            return Err(Error::usage(tr(
+                "Alias readback mismatch",
+                "别名或对端身份回读不一致",
+            )));
+        }
+        Ok(())
     }
 
     pub fn radio_clear_slot(&mut self, slot: Option<u8>) -> Result<()> {
@@ -1033,6 +1165,37 @@ impl Drop for Probe {
 mod tests {
     use super::*;
     use crate::raw::transport::script::{Late, Script};
+
+    #[test]
+    fn usb_radio_route_survives_offline_peer() {
+        struct Offline(bool);
+        impl Transport for Offline {
+            fn describe(&self) -> String {
+                "USB XRobot-XRDAP-001122334455".into()
+            }
+            fn send(&mut self, _: &[u8]) -> Result<()> {
+                panic!("route must not use the remote DAP endpoint")
+            }
+            fn recv(&mut self, _: Duration) -> Result<Vec<u8>> {
+                unreachable!()
+            }
+            fn control(&mut self, req: &[u8]) -> Result<Option<Vec<u8>>> {
+                match req {
+                    [control::OP_RADIO_SETTINGS] => {
+                        let mut reply = vec![0; if self.0 { 24 } else { 2 }];
+                        reply[0] = req[0];
+                        Ok(Some(reply))
+                    }
+                    [control::OP_RADIO_SET_ROLE, 1] if self.0 => Ok(Some(vec![req[0], 0])),
+                    _ => panic!("unexpected or unvalidated mutation"),
+                }
+            }
+        }
+        for valid in [true, false] {
+            let mut p = Probe::new(Box::new(Offline(valid)), Duration::from_secs(1));
+            assert_eq!(p.control(&[control::OP_RADIO_SET_ROLE, 1]).is_ok(), valid);
+        }
+    }
 
     fn probe(link: &Script) -> Probe {
         Probe::new(Box::new(link.clone()), Duration::from_secs(2))
