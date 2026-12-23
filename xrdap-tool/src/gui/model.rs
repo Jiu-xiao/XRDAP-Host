@@ -44,6 +44,54 @@ pub(super) struct Watch {
     pub(super) changed_at: Option<Instant>,
 }
 
+/// 实时衍生曲线的二元运算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MathOp {
+    Sub,
+    AbsSub,
+    Add,
+}
+
+impl MathOp {
+    pub const ALL: [MathOp; 3] = [MathOp::Sub, MathOp::AbsSub, MathOp::Add];
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            MathOp::Sub => "A − B",
+            MathOp::AbsSub => "|A − B|",
+            MathOp::Add => "A + B",
+        }
+    }
+
+    pub fn apply(self, a: f64, b: f64) -> f64 {
+        match self {
+            MathOp::Sub => a - b,
+            MathOp::AbsSub => (a - b).abs(),
+            MathOp::Add => a + b,
+        }
+    }
+
+    pub fn label(self, a: &str, b: &str) -> String {
+        match self {
+            MathOp::Sub => format!("{a} − {b}"),
+            MathOp::AbsSub => format!("|{a} − {b}|"),
+            MathOp::Add => format!("{a} + {b}"),
+        }
+    }
+}
+
+/// 实时调试中基于两条监视曲线计算的衍生曲线（例如两线求差）。
+pub(super) struct DerivedCurve {
+    pub(super) id: u64,
+    pub(super) name: String,
+    pub(super) a_id: u64,
+    pub(super) b_id: u64,
+    pub(super) op: MathOp,
+    pub(super) chart: u8,
+    pub(super) show: bool,
+    pub(super) channel: usize,
+}
+
 /// 变量面板里打开的一棵成员树。
 pub(super) struct VarTree {
     /// 根变量的表达式，也是窗口标题

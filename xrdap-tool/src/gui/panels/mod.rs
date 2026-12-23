@@ -4,9 +4,11 @@ mod connection;
 mod controls;
 mod elf_vars;
 mod flash;
+mod live_analysis;
 mod plot_panel;
 mod radio;
 mod watches;
 mod wifi;
 
 pub(crate) use elf_vars::{ElfLoaded, SavedWatch};
+pub(crate) use live_analysis::LiveAnalysisTab;

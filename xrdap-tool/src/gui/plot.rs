@@ -31,6 +31,8 @@ pub struct PlotView {
     pub cursor_b: Option<f64>,
     /// 浮动的图例窗口是否显示；窗口的位置、大小和折叠状态由 egui 记忆保存
     pub legend_open: bool,
+    /// 最近一帧主图实际显示的 X 轴范围（供实时分析面板计算统计与 FFT）
+    pub last_bounds: (f64, f64),
 }
 
 impl Default for PlotView {
@@ -40,6 +42,7 @@ impl Default for PlotView {
             cursor_a: None,
             cursor_b: None,
             legend_open: true,
+            last_bounds: (0.0, 10.0),
         }
     }
 }
@@ -192,6 +195,7 @@ impl PlotView {
                     let b = p.plot_bounds();
                     (b.min()[0], b.max()[0])
                 };
+                self.last_bounds = (x0, x1);
                 for c in curves.iter().filter(|c| c.show && c.chart == chart) {
                     let mut pts = c.series.decimated(x0, x1, buckets);
                     if normalize {

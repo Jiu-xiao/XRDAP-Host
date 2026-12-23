@@ -182,6 +182,20 @@ impl App {
                     .weak()
                     .small(),
                 );
+                if let Some(last) = self.last_csv_path.clone() {
+                    ui.add_space(4.0);
+                    if ui
+                        .button(tr(
+                            "Open last recording in CSV Analysis",
+                            "在 CSV 分析中打开上次录制",
+                        ))
+                        .on_hover_text(last.display().to_string())
+                        .clicked()
+                    {
+                        open = false;
+                        self.open_csv_in_viewer(last);
+                    }
+                }
             });
         ctx.data_mut(|d| d.insert_persisted(fold, collapsed));
         self.csv_settings_open = open;
@@ -191,11 +205,14 @@ impl App {
         if let Some(c) = self.csv.take() {
             let path = c.path.clone();
             match c.finish() {
-                Ok(rows) => self.log(trf!(
-                    "Recording ended: {}, {rows} rows",
-                    "录制结束：{}，{rows} 行",
-                    path.display()
-                )),
+                Ok(rows) => {
+                    self.last_csv_path = Some(path.clone());
+                    self.log(trf!(
+                        "Recording ended: {}, {rows} rows",
+                        "录制结束：{}，{rows} 行",
+                        path.display()
+                    ));
+                }
                 Err(e) => self.log(trf!(
                     "Writing {} failed: {e}",
                     "写 {} 失败：{e}",
@@ -240,6 +257,7 @@ impl App {
         let mut csv_on = false;
         let mut csv_off = false;
         let mut clear = false;
+        let mut open_last: Option<PathBuf> = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Period", "周期"));
             ui.add_enabled(
@@ -326,6 +344,17 @@ impl App {
                 "Set default CSV folder and filename prefix (auto-renames to prevent overwrite)",
                 "设置 CSV 默认保存目录与文件名前缀（自动防重名改名）",
             ));
+            if self.csv.is_none() {
+                if let Some(last) = self.last_csv_path.clone() {
+                    if ui
+                        .button(tr("Open CSV Analysis", "在 CSV 分析中打开"))
+                        .on_hover_text(last.display().to_string())
+                        .clicked()
+                    {
+                        open_last = Some(last);
+                    }
+                }
+            }
             ui.separator();
             ui.label(tr("Window", "窗口"));
             egui::ComboBox::from_id_salt("window")
@@ -352,6 +381,11 @@ impl App {
                     "Floating curve legend: drag, fold and resize it, scroll through long lists",
                     "浮动的曲线图例：可拖动、折叠、调整大小，滚轮查看长列表",
                 ));
+            ui.toggle_value(&mut self.analysis_open, tr("Data Analysis", "数据分析"))
+                .on_hover_text(tr(
+                    "Toggle live stats table, FFT spectrum, and diff/math curves",
+                    "展开/收起数据分析面板（统计表 / FFT 频谱 / 两线求差）",
+                ));
         });
         if start {
             self.start();
@@ -369,6 +403,9 @@ impl App {
             for w in &mut self.watches {
                 w.series.clear();
             }
+        }
+        if let Some(last) = open_last {
+            self.open_csv_in_viewer(last);
         }
         if self.sampling {
             let s = self.stats;

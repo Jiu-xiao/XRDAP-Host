@@ -10,7 +10,28 @@ use crate::gui::theme::Palette;
 impl App {
     pub(crate) fn ui_plot(&mut self, ui: &mut egui::Ui) {
         let p = Palette::current(ui);
-        let curves: Vec<Curve> = self
+        let t_last = self.t_last.unwrap_or(0.0);
+        let (x0, x1) = if !self.paused {
+            let lo = (t_last - self.window_s).max(0.0);
+            (lo, lo + self.window_s)
+        } else {
+            self.plot.last_bounds
+        };
+        let derived_data: Vec<_> = self
+            .derived
+            .iter()
+            .map(|d| {
+                (
+                    d.id,
+                    d.name.as_str(),
+                    d.channel,
+                    d.chart,
+                    d.show,
+                    self.derived_series_in_range(d, x0, x1),
+                )
+            })
+            .collect();
+        let mut curves: Vec<Curve> = self
             .watches
             .iter()
             .map(|w| Curve {
@@ -23,14 +44,26 @@ impl App {
                 show: w.show,
             })
             .collect();
+        for (id, name, channel, chart, show, series) in &derived_data {
+            curves.push(Curve {
+                id: *id,
+                name,
+                color: p.channel(*channel),
+                chart: *chart,
+                series,
+                float: true,
+                show: *show,
+            });
+        }
         self.plot.ui_cursors(ui, &curves);
-        let t_last = self.t_last.unwrap_or(0.0);
         let toggle = self
             .plot
             .ui_plots(ui, &curves, !self.paused, t_last, self.window_s);
         if let Some(id) = toggle {
             if let Some(w) = self.watches.iter_mut().find(|w| w.id == id) {
                 w.show = !w.show;
+            } else if let Some(d) = self.derived.iter_mut().find(|d| d.id == id) {
+                d.show = !d.show;
             }
         }
     }
