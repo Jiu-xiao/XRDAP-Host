@@ -2,12 +2,15 @@
 //! `App` 是唯一的状态持有者；各块界面在 `panels/`，数据类型在 `model.rs`。
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 use xrdap::cortex::{AfterReset, CoreStatus};
+use xrdap::flash::{FlashProgress, FlashReport};
 use xrdap::lang::tr;
 use xrdap::share::Event as ShareEvent;
 use xrdap::trf;
@@ -68,6 +71,15 @@ pub struct App {
     pub(super) elf_path: String,
     /// 后台正在读的 ELF；读完前不能开始采样
     pub(super) elf_loading: Option<Receiver<ElfLoaded>>,
+    pub(super) flash_follow_elf: bool,
+    pub(super) flash_path: String,
+    pub(super) flash_bin_base: String,
+    pub(super) flash_chip_erase: bool,
+    pub(super) flash_reset_after: bool,
+    pub(super) flash_busy: bool,
+    pub(super) flash_progress: Option<FlashProgress>,
+    pub(super) flash_result: Option<Result<FlashReport, String>>,
+    pub(super) flash_cancel: Arc<AtomicBool>,
     /// 等 ELF 读完再恢复的监视项（启动时从设置里读出来的）
     pub(super) restore: Vec<SavedWatch>,
     pub(super) syms: SymbolTable,
@@ -99,6 +111,14 @@ pub struct App {
     pub(super) paused: bool,
     pub(super) plot: PlotView,
     pub(super) csv: Option<Csv>,
+    /// CSV 默认保存目录（空表示每次弹窗选择）
+    pub(super) csv_dir: String,
+    /// CSV 文件名前缀（实际文件名附加本地时间戳，重名时自动加 `_2`、`_3`）
+    pub(super) csv_prefix: String,
+    /// 设好默认目录后点击录制时直接开始、不弹窗
+    pub(super) csv_auto: bool,
+    /// 是否打开 CSV 录制设置浮窗
+    pub(super) csv_settings_open: bool,
 
     pub(super) log: VecDeque<String>,
     /// 亮暗主题的选择
@@ -171,6 +191,15 @@ impl App {
             radio_aliases: Default::default(),
             elf_path: get("xrdap.elf").unwrap_or_default(),
             elf_loading: None,
+            flash_follow_elf: true,
+            flash_path: String::new(),
+            flash_bin_base: "0x08000000".into(),
+            flash_chip_erase: false,
+            flash_reset_after: true,
+            flash_busy: false,
+            flash_progress: None,
+            flash_result: None,
+            flash_cancel: Arc::new(AtomicBool::new(false)),
             restore: Vec::new(),
             syms: SymbolTable::new(),
             vars: Vec::new(),
@@ -202,6 +231,12 @@ impl App {
                 ..Default::default()
             },
             csv: None,
+            csv_dir: get("xrdap.csv_dir").unwrap_or_default(),
+            csv_prefix: get("xrdap.csv_prefix")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "xrdap".into()),
+            csv_auto: get("xrdap.csv_auto").is_none_or(|v| v != "0"),
+            csv_settings_open: false,
             log: VecDeque::new(),
             theme: Choice::from_key(&get("xrdap.theme").unwrap_or_default()),
         };
@@ -432,6 +467,8 @@ impl App {
                 self.radio = None;
                 self.radio_busy = false;
                 self.radio_aliases = Default::default();
+                self.flash_busy = false;
+                self.flash_progress = None;
                 self.core = None;
                 self.core_info.clear();
                 self.core_busy = false;
@@ -466,6 +503,32 @@ impl App {
             Event::Frames(frames) => self.on_frames(frames),
             Event::Stats(s) => self.on_stats(s),
             Event::Stopped => self.on_stopped(),
+            Event::FlashProgress(p) => {
+                self.flash_progress = Some(p);
+            }
+            Event::FlashDone(res) => {
+                self.flash_busy = false;
+                self.flash_progress = None;
+                match &res {
+                    Ok(r) => self.log(trf!(
+                        "Flash & verify PASS: {} ({} KiB), {} bytes, {} sectors, CRC32 0x{:08X}, {:.2}s{}",
+                        "烧录与校验通过：{}（{} KiB），{} 字节，擦除 {} 扇区，CRC32 0x{:08X}，耗时 {:.2}s{}",
+                        r.chip,
+                        r.flash_kb,
+                        r.bytes_written,
+                        r.sectors_erased,
+                        r.crc32_actual,
+                        r.elapsed.as_secs_f32(),
+                        if r.reset_done {
+                            tr(", reset and running", "，已复位运行")
+                        } else {
+                            ""
+                        }
+                    )),
+                    Err(e) => self.log(trf!("Flash failed: {e}", "烧录失败：{e}")),
+                }
+                self.flash_result = Some(res);
+            }
         }
     }
 
@@ -653,6 +716,8 @@ impl eframe::App for App {
                         ui.add_space(8.0);
                         theme::card(ui, |ui| self.ui_elf(ui));
                         ui.add_space(8.0);
+                        theme::card(ui, |ui| self.ui_flash(ui));
+                        ui.add_space(8.0);
                         theme::card(ui, |ui| self.ui_vars(ui));
                     });
             });
@@ -668,7 +733,13 @@ impl eframe::App for App {
             self.ui_plot(ui);
         });
         self.ui_tree(ctx);
-        if self.sampling || self.starting || self.connecting || self.target_busy || self.radio_busy
+        self.ui_csv_settings(ctx);
+        if self.sampling
+            || self.starting
+            || self.connecting
+            || self.target_busy
+            || self.radio_busy
+            || self.flash_busy
         {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
@@ -695,6 +766,9 @@ impl eframe::App for App {
         storage.set_string("xrdap.window", self.window_s.to_string());
         storage.set_string("xrdap.normalize", u8::from(self.plot.normalize).to_string());
         storage.set_string("xrdap.user_only", u8::from(self.user_only).to_string());
+        storage.set_string("xrdap.csv_dir", self.csv_dir.clone());
+        storage.set_string("xrdap.csv_prefix", self.csv_prefix.clone());
+        storage.set_string("xrdap.csv_auto", u8::from(self.csv_auto).to_string());
         let watches: Vec<String> = self
             .watches
             .iter()

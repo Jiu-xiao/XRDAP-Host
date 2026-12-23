@@ -55,6 +55,7 @@ pub mod discover;
 pub mod elf;
 mod error;
 pub mod expr;
+pub mod flash;
 pub mod lang;
 pub mod open;
 pub mod raw;
