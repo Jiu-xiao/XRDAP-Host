@@ -435,10 +435,12 @@ impl CsvViewer {
         self.error_msg = None;
         self.status_msg = None;
         self.next_color_idx = 0;
+        self.drag = None;
         self.x_min = 0.0;
         self.x_max = 1.0;
         self.y_left = None;
         self.y_right = None;
+        self.split_y_zoom = 1.0;
         self.auto_y = true;
     }
 
@@ -660,6 +662,67 @@ impl CsvViewer {
 
     fn dataset_by_id(&self, id: u64) -> Option<&Dataset> {
         self.datasets.iter().find(|d| d.id == id)
+    }
+
+    /// 切换数据集的 X 轴列时同步 `self.series`：移除新 X 列，并把旧 X 列加回候选列表（默认隐藏）。
+    fn sync_x_column(&mut self, ds_id: u64, old_x: Option<usize>, new_x: Option<usize>) {
+        if let Some(nx) = new_x {
+            self.series
+                .retain(|s| !(s.dataset_id == ds_id && s.col_index == Some(nx)));
+        }
+        if let Some(ox) = old_x {
+            let exists = self
+                .series
+                .iter()
+                .any(|s| s.dataset_id == ds_id && s.col_index == Some(ox));
+            if !exists {
+                let multi = self.datasets.len() > 1;
+                if let Some(ds) = self.datasets.iter().find(|d| d.id == ds_id) {
+                    if let Some(col) = ds.columns.get(ox).filter(|c| c.is_numeric) {
+                        let label = if multi {
+                            format!("{} · {}", ds.name, col.short_name)
+                        } else {
+                            col.short_name.clone()
+                        };
+                        let id = self.next_series_id;
+                        self.next_series_id += 1;
+                        let color_idx = self.next_color_idx;
+                        self.next_color_idx += 1;
+                        self.series.push(CsvSeries {
+                            id,
+                            dataset_id: ds_id,
+                            col_index: Some(col.index),
+                            formula: None,
+                            values: col.values.clone(),
+                            label,
+                            full_name: col.name.clone(),
+                            color_idx,
+                            visible: false,
+                            axis: Axis::Left,
+                            smooth_cache: None,
+                        });
+                    }
+                }
+            }
+        }
+        if self
+            .fft_series_id
+            .is_some_and(|sid| !self.series.iter().any(|s| s.id == sid))
+        {
+            self.fft_series_id = self.series.iter().find(|s| s.visible).map(|s| s.id);
+        }
+        if self
+            .diff_a_id
+            .is_some_and(|sid| !self.series.iter().any(|s| s.id == sid))
+        {
+            self.diff_a_id = None;
+        }
+        if self
+            .diff_b_id
+            .is_some_and(|sid| !self.series.iter().any(|s| s.id == sid))
+        {
+            self.diff_b_id = None;
+        }
     }
 
     fn visible_y_bounds(&mut self, axis: Option<Axis>) -> (f64, f64) {
@@ -1036,7 +1099,7 @@ impl CsvViewer {
                     );
                 } else {
                     let mut remove_id = None;
-                    let mut refresh_ids = Vec::new();
+                    let mut x_changes: Vec<(u64, Option<usize>, Option<usize>)> = Vec::new();
                     for ds in &mut self.datasets {
                         theme::card(ui, |ui| {
                             ui.set_max_width(ui.available_width());
@@ -1100,13 +1163,16 @@ impl CsvViewer {
                                     });
                                 if ds.x_col != prev {
                                     ds.refresh_x();
-                                    refresh_ids.push(ds.id);
+                                    x_changes.push((ds.id, prev, ds.x_col));
                                 }
                             });
                         });
                         ui.add_space(4.0);
                     }
-                    if !refresh_ids.is_empty() {
+                    if !x_changes.is_empty() {
+                        for (ds_id, old_x, new_x) in x_changes {
+                            self.sync_x_column(ds_id, old_x, new_x);
+                        }
                         self.fft_cache = None;
                         self.reset_view(false);
                     }
@@ -2117,10 +2183,12 @@ impl CsvViewer {
                 let cur_span = (self.x_max - self.x_min).max(1e-12);
                 match kind {
                     MinimapDrag::Move { offset_frac } => {
-                        let lo = (x_ptr - offset_frac * cur_span)
-                            .clamp(full_lo, (full_hi - cur_span).max(full_lo));
-                        self.x_min = lo;
-                        self.x_max = (lo + cur_span).min(full_hi);
+                        if cur_span < full_span {
+                            let lo = (x_ptr - offset_frac * cur_span)
+                                .clamp(full_lo, (full_hi - cur_span).max(full_lo));
+                            self.x_min = lo;
+                            self.x_max = lo + cur_span;
+                        }
                     }
                     MinimapDrag::Left => {
                         self.x_min = x_ptr.min(self.x_max - full_span * 1e-5).max(full_lo);
@@ -2146,10 +2214,16 @@ impl CsvViewer {
                 if pos.x < sel_l || pos.x > sel_r {
                     self.push_zoom();
                     let center = px_to_val(pos.x, inner.left(), inner.right(), full_lo, full_hi);
-                    let half = 0.5 * (self.x_max - self.x_min).max(1e-12);
-                    let lo = (center - half).clamp(full_lo, (full_hi - 2.0 * half).max(full_lo));
-                    self.x_min = lo;
-                    self.x_max = (lo + 2.0 * half).min(full_hi);
+                    let cur_span = (self.x_max - self.x_min).max(1e-12);
+                    let half = 0.5 * cur_span;
+                    if cur_span < full_span {
+                        let lo = (center - half).clamp(full_lo, (full_hi - cur_span).max(full_lo));
+                        self.x_min = lo;
+                        self.x_max = lo + cur_span;
+                    } else {
+                        self.x_min = center - half;
+                        self.x_max = center + half;
+                    }
                 }
             }
         }
@@ -2684,7 +2758,12 @@ impl CsvViewer {
     }
 
     fn ui_drop_overlay(&self, ctx: &egui::Context) {
-        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let hovering = ctx.input(|i| {
+            i.raw
+                .hovered_files
+                .iter()
+                .any(|f| f.path.as_ref().is_none_or(|p| is_csv_file(p)))
+        });
         if !hovering {
             return;
         }
@@ -3336,9 +3415,12 @@ fn csv_quote(s: &str) -> String {
 
 /// 判断文件扩展名是否适合作为 CSV/文本波形数据加载。
 pub fn is_csv_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "csv" | "tsv" | "txt"))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "csv" | "tsv" | "txt" | "log"
+        )
+    })
 }
 
 /// 严格限制在可用宽度内的紧凑右对齐行：右侧先放按钮，左侧内容自动裁剪，绝不撑宽 SidePanel。

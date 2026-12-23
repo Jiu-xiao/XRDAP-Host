@@ -271,6 +271,7 @@ pub(super) fn local_timestamp_compact() -> String {
     }
     #[cfg(not(windows))]
     {
+        // 非 Windows 平台零依赖回退：使用 UTC 时间戳
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);

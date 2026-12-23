@@ -84,7 +84,7 @@ pub fn compute_stats(ds: &Dataset, values: &[f64], x0: f64, x1: f64) -> Option<W
     }))
 }
 
-/// NaN 安全的前缀滑动窗口中心均值（SMA）。
+/// NaN 安全且定期重算防浮点漂移的滑动窗口中心均值（SMA）。
 pub fn compute_sma(arr: &[f64], w: usize) -> Vec<f64> {
     let n = arr.len();
     if w <= 1 || n == 0 {
@@ -92,28 +92,47 @@ pub fn compute_sma(arr: &[f64], w: usize) -> Vec<f64> {
     }
     let mut out = vec![f64::NAN; n];
     let half = w / 2;
+    let resync_every = w.max(64);
     let mut sum = 0.0;
     let mut cnt = 0usize;
     let mut l = 0usize;
     let mut r_plus_1 = 0usize;
+    let mut max_abs_in_sum = 0.0_f64;
     for (i, slot) in out.iter_mut().enumerate() {
         let target_l = i.saturating_sub(half);
         let target_r_excl = (i + half + 1).min(n);
+        let mut need_resync = i > 0 && i.is_multiple_of(resync_every);
         while r_plus_1 < target_r_excl {
             let v = arr[r_plus_1];
             if v.is_finite() {
                 sum += v;
                 cnt += 1;
+                max_abs_in_sum = max_abs_in_sum.max(v.abs());
             }
             r_plus_1 += 1;
         }
         while l < target_l {
             let v = arr[l];
             if v.is_finite() {
+                if v.abs() >= max_abs_in_sum * 0.5 && max_abs_in_sum > 0.0 {
+                    need_resync = true;
+                }
                 sum -= v;
                 cnt -= 1;
             }
             l += 1;
+        }
+        if need_resync {
+            sum = 0.0;
+            cnt = 0;
+            max_abs_in_sum = 0.0;
+            for &v in &arr[target_l..target_r_excl] {
+                if v.is_finite() {
+                    sum += v;
+                    cnt += 1;
+                    max_abs_in_sum = max_abs_in_sum.max(v.abs());
+                }
+            }
         }
         if cnt > 0 {
             *slot = sum / cnt as f64;
@@ -352,12 +371,22 @@ pub fn nice_ticks(min_val: f64, max_val: f64, max_ticks: usize) -> Vec<f64> {
     } else {
         10.0 * mag
     };
+    if step <= 0.0 || !step.is_finite() {
+        return vec![min_val];
+    }
     let start = (min_val / step).ceil() * step;
+    if !start.is_finite() {
+        return vec![min_val];
+    }
     let mut out = Vec::new();
     let mut v = start;
     while v <= max_val + step * 1e-9 && out.len() < 60 {
         out.push(if v.abs() < step * 1e-9 { 0.0 } else { v });
-        v += step;
+        let next = v + step;
+        if next <= v {
+            break;
+        }
+        v = next;
     }
     out
 }
@@ -441,8 +470,17 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, String> {
         }
         if ch.is_ascii_alphabetic() || ch == '_' {
             let s = i;
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                i += 1;
+            while i < chars.len() {
+                let c = chars[i];
+                let dot_ident = c == '.'
+                    && chars
+                        .get(i + 1)
+                        .is_some_and(|n| n.is_ascii_alphabetic() || *n == '_');
+                if c.is_ascii_alphanumeric() || c == '_' || dot_ident {
+                    i += 1;
+                } else {
+                    break;
+                }
             }
             let text: String = chars[s..i].iter().collect();
             out.push(Tok::Id(text));
@@ -874,5 +912,19 @@ mod tests {
         assert!((out[0] - 1.0).abs() < 1e-9);
         assert!((out[1] - 2.0).abs() < 1e-9);
         assert!((out[2] - 4.0).abs() < 1e-9);
+
+        let mut spike = vec![0.0; 20];
+        spike[1] = 1e14;
+        let sm = compute_sma(&spike, 3);
+        assert_eq!(sm[10], 0.0, "spike drift leaked: {}", sm[10]);
+    }
+
+    #[test]
+    fn formula_supports_dotted_names_and_nice_ticks_guards_zero_step() {
+        let text = "t,motor_0.spd,motor_1.spd\n0.0,10,4\n0.1,12,7\n";
+        let ds = parse_csv(1, text, "m.csv".into(), text.len()).unwrap();
+        let diff = eval_formula("motor_0.spd - motor_1.spd", &ds).unwrap();
+        assert_eq!(diff, vec![6.0, 5.0]);
+        assert_eq!(nice_ticks(1.0, 1.0 + 1e-320, 5), vec![1.0]);
     }
 }

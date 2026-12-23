@@ -303,10 +303,17 @@ struct ChipInfo {
     sectors: Vec<Sector>,
 }
 
+const OPTCR_DB1M: u32 = 1 << 30;
+
 fn build_f4_sectors(flash_kb: u32, dual_bank: bool) -> Vec<Sector> {
-    let limit = FLASH_BASE_ADDR + flash_kb * 1024;
+    let total_bytes = flash_kb * 1024;
+    let bank_bytes = if dual_bank {
+        total_bytes / 2
+    } else {
+        total_bytes
+    };
     let mut out = Vec::new();
-    let mut push_bank = |base: u32, snb_base: u32| {
+    let mut push_bank = |base: u32, limit: u32, snb_base: u32| {
         let layout: &[(u32, u32)] = &[
             (0x0000_0000, 0x4000),
             (0x0000_4000, 0x4000),
@@ -333,28 +340,26 @@ fn build_f4_sectors(flash_kb: u32, dual_bank: bool) -> Vec<Sector> {
             });
         }
     };
-    push_bank(FLASH_BASE_ADDR, 0);
-    if dual_bank && flash_kb > 1024 {
-        push_bank(FLASH_BASE_ADDR + 0x0010_0000, 16);
+    push_bank(FLASH_BASE_ADDR, FLASH_BASE_ADDR + bank_bytes, 0);
+    if dual_bank {
+        push_bank(
+            FLASH_BASE_ADDR + bank_bytes,
+            FLASH_BASE_ADDR + total_bytes,
+            16,
+        );
     }
     out
 }
 
-fn identify_stm32f4(probe: &mut Probe) -> Result<ChipInfo> {
+fn identify_stm32f4(probe: &mut Probe) -> Result<(ChipInfo, u32)> {
     let idcode = cortex::read_u32(probe, DBGMCU_IDCODE)?;
     let dev_id = idcode & 0x0FFF;
-    let raw_size = (cortex::read_u32(probe, STM32F4_FLASHSIZE_WORD)? >> 16) & 0xFFFF;
-    let flash_kb = if (64..=2048).contains(&raw_size) {
-        raw_size
-    } else {
-        1024
-    };
-    let (name, err_mask, dual_bank) = match dev_id {
-        0x413 => ("STM32F405/F407/F415/F417", SR_ERR_F407, false),
-        0x419 => ("STM32F42x/F43x", SR_ERR_F42X, flash_kb > 1024),
-        0x423 => ("STM32F401xB/C", SR_ERR_F407, false),
-        0x433 => ("STM32F401xD/E", SR_ERR_F407, false),
-        0x431 => ("STM32F411", SR_ERR_F407, false),
+    let (name, err_mask) = match dev_id {
+        0x413 => ("STM32F405/F407/F415/F417", SR_ERR_F407),
+        0x419 => ("STM32F42x/F43x", SR_ERR_F42X),
+        0x423 => ("STM32F401xB/C", SR_ERR_F407),
+        0x433 => ("STM32F401xD/E", SR_ERR_F407),
+        0x431 => ("STM32F411", SR_ERR_F407),
         _ => {
             return Err(Error::Target(trf!(
                 "Unsupported MCU DEV_ID 0x{dev_id:03X} (DBGMCU_IDCODE 0x{idcode:08X}); built-in flasher currently supports STM32F4",
@@ -362,14 +367,26 @@ fn identify_stm32f4(probe: &mut Probe) -> Result<ChipInfo> {
             )))
         }
     };
+    let raw_size = (cortex::read_u32(probe, STM32F4_FLASHSIZE_WORD)? >> 16) & 0xFFFF;
+    let flash_kb = if (64..=2048).contains(&raw_size) {
+        raw_size
+    } else {
+        1024
+    };
+    let optcr = cortex::read_u32(probe, FLASH_OPTCR)?;
+    let dual_bank =
+        dev_id == 0x419 && (flash_kb > 1024 || (flash_kb == 1024 && (optcr & OPTCR_DB1M) != 0));
     let sectors = build_f4_sectors(flash_kb, dual_bank);
-    Ok(ChipInfo {
-        name,
-        flash_kb,
-        err_mask,
-        dual_bank,
-        sectors,
-    })
+    Ok((
+        ChipInfo {
+            name,
+            flash_kb,
+            err_mask,
+            dual_bank,
+            sectors,
+        },
+        optcr,
+    ))
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
@@ -502,10 +519,9 @@ pub fn flash_stm32f4(
         .into(),
     });
     cortex::halt(probe)?;
-    let chip = identify_stm32f4(probe)?;
+    let (chip, optcr) = identify_stm32f4(probe)?;
 
     // 检查 RDP 读保护（0xAA = Level 0 未保护）
-    let optcr = cortex::read_u32(probe, FLASH_OPTCR)?;
     let rdp = (optcr >> 8) & 0xFF;
     if rdp != 0xAA {
         return Err(Error::Target(trf!(
@@ -637,13 +653,14 @@ pub fn flash_stm32f4(
             wait_flash_idle(probe, Duration::from_secs(2), chip.err_mask)?;
             Ok(())
         })();
+        if prog_res.is_err() {
+            // 先清 DP 粘滞错误，再清 FLASH_CR.PG 并恢复重试阈值与锁位
+            let _ = probe.clear_errors();
+        }
         let _ = cortex::write_u32(probe, FLASH_CR, 0);
         let _ = probe.transfer_configure(0, DEFAULT_WAIT_RETRY, 0);
         lock_flash_best_effort(probe);
-        if let Err(e) = prog_res {
-            let _ = probe.clear_errors();
-            return Err(e);
-        }
+        prog_res?;
 
         // 清空 ART 缓存后再回读校验
         reset_flash_caches(probe, acr_off)?;
@@ -1064,5 +1081,20 @@ mod tests {
                 .concat()
             )
         );
+    }
+
+    #[test]
+    fn dual_bank_1mb_and_2mb_sector_maps() {
+        let s1 = build_f4_sectors(1024, true);
+        assert_eq!(s1.len(), 16);
+        assert_eq!((s1[7].snb, s1[7].start), (7, 0x0806_0000));
+        assert_eq!((s1[8].snb, s1[8].start), (16, 0x0808_0000));
+        assert_eq!((s1[15].snb, s1[15].start), (23, 0x080E_0000));
+
+        let s2 = build_f4_sectors(2048, true);
+        assert_eq!(s2.len(), 24);
+        assert_eq!((s2[11].snb, s2[11].start), (11, 0x080E_0000));
+        assert_eq!((s2[12].snb, s2[12].start), (16, 0x0810_0000));
+        assert_eq!((s2[23].snb, s2[23].start), (27, 0x081E_0000));
     }
 }

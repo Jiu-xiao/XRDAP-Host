@@ -252,7 +252,7 @@ impl App {
                 .and_then(|id| options.iter().find(|(oid, _, _)| *oid == id))
                 .map_or("-", |(_, name, _)| name.as_str());
             egui::ComboBox::from_id_salt("live_fft_curve")
-                .selected_text(cur_name)
+                .selected_text(truncate_chars(cur_name, 28))
                 .width(220.0)
                 .show_ui(ui, |ui| {
                     for (id, name, _) in &options {
@@ -460,7 +460,7 @@ impl App {
             };
             let a_name = name_of(self.diff_a_id, &self.watches);
             egui::ComboBox::from_id_salt("live_diff_a")
-                .selected_text(a_name)
+                .selected_text(truncate_chars(&a_name, 24))
                 .width(150.0)
                 .show_ui(ui, |ui| {
                     for w in &self.watches {
@@ -477,7 +477,7 @@ impl App {
                 });
             let b_name = name_of(self.diff_b_id, &self.watches);
             egui::ComboBox::from_id_salt("live_diff_b")
-                .selected_text(b_name)
+                .selected_text(truncate_chars(&b_name, 24))
                 .width(150.0)
                 .show_ui(ui, |ui| {
                     for w in &self.watches {
@@ -550,4 +550,13 @@ impl App {
             }
         }
     }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
