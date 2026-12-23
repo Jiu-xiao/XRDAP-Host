@@ -2,6 +2,10 @@
 
 use std::collections::VecDeque;
 
+use super::csv_viewer::analysis::{welford_stats, WindowStats};
+use super::model::MathOp;
+
+#[derive(Clone)]
 pub struct Series {
     pts: VecDeque<[f64; 2]>,
     keep_s: f64,
@@ -19,6 +23,94 @@ impl Series {
 
     pub fn clear(&mut self) {
         self.pts.clear();
+    }
+
+    pub fn has_points(&self) -> bool {
+        !self.pts.is_empty()
+    }
+
+    /// 收集 `[t0, t1]` 范围内的所有有限时间戳（用于构建多变量对齐快照）。
+    pub fn timestamps_in_range(&self, t0: f64, t1: f64, out: &mut Vec<f64>) {
+        let start = self.pts.partition_point(|p| p[0] < t0);
+        let end = self.pts.partition_point(|p| p[0] <= t1);
+        for &p in self.pts.range(start..end) {
+            if p[0].is_finite() {
+                out.push(p[0]);
+            }
+        }
+    }
+
+    /// 提取 `[t0, t1]` 范围内的 `(ts, vs)` 切片，供 FFT 等分析使用。
+    pub fn slice_xy(&self, t0: f64, t1: f64) -> (Vec<f64>, Vec<f64>) {
+        let start = self.pts.partition_point(|p| p[0] < t0);
+        let end = self.pts.partition_point(|p| p[0] <= t1);
+        let mut xs = Vec::with_capacity(end.saturating_sub(start));
+        let mut ys = Vec::with_capacity(end.saturating_sub(start));
+        for &p in self.pts.range(start..end) {
+            if p[0].is_finite() && p[1].is_finite() {
+                xs.push(p[0]);
+                ys.push(p[1]);
+            }
+        }
+        (xs, ys)
+    }
+
+    /// 计算 `[t0, t1]` 范围内的 Welford 统计信息。
+    pub fn stats_in_range(&self, t0: f64, t1: f64) -> Option<WindowStats> {
+        let start = self.pts.partition_point(|p| p[0] < t0);
+        let end = self.pts.partition_point(|p| p[0] <= t1);
+        welford_stats(self.pts.range(start..end).map(|p| p[1]))
+    }
+
+    /// 按时间戳对两条曲线在 `[t0, t1]` 内执行 O(N) 归并运算（两端各保留 1 点保证跨界连线完整）。
+    pub fn derive_in_range(
+        a: &Series,
+        b: &Series,
+        op: MathOp,
+        t0: f64,
+        t1: f64,
+        keep_s: f64,
+        max_points: usize,
+    ) -> Series {
+        let mut out = Series::new(keep_s, max_points);
+        if a.pts.is_empty() || b.pts.is_empty() {
+            return out;
+        }
+        let start = a.pts.partition_point(|p| p[0] < t0).saturating_sub(1);
+        let end = (a.pts.partition_point(|p| p[0] <= t1) + 1).min(a.pts.len());
+        if start >= end {
+            return out;
+        }
+        let first_t = a.pts[start][0];
+        let mut bi = b.pts.partition_point(|p| p[0] <= first_t).saturating_sub(1);
+        let blen = b.pts.len();
+        for &pa in a.pts.range(start..end) {
+            let t = pa[0];
+            while bi + 1 < blen && b.pts[bi + 1][0] <= t {
+                bi += 1;
+            }
+            if b.pts[bi][0] <= t {
+                let v = op.apply(pa[1], b.pts[bi][1]);
+                if v.is_finite() {
+                    out.pts.push_back([t, v]);
+                }
+            }
+        }
+        out
+    }
+
+    /// 按时间戳对两条曲线执行 O(N) 全范围归并运算（以 `a` 的采样时刻为准，取 `b` 的最近保持值）。
+    #[cfg(test)]
+    pub fn derive(a: &Series, b: &Series, op: MathOp, keep_s: f64, max_points: usize) -> Series {
+        Self::derive_in_range(
+            a,
+            b,
+            op,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            keep_s,
+            max_points,
+        )
     }
 
     pub fn push(&mut self, t: f64, v: f64) {

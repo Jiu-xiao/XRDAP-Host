@@ -2,6 +2,7 @@
 //! 别的调试工具。
 
 mod app;
+mod csv_viewer;
 mod fonts;
 mod model;
 mod panels;

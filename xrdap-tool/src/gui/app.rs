@@ -2,12 +2,16 @@
 //! `App` 是唯一的状态持有者；各块界面在 `panels/`，数据类型在 `model.rs`。
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 use xrdap::cortex::{AfterReset, CoreStatus};
+use xrdap::flash::{FlashProgress, FlashReport};
 use xrdap::lang::tr;
 use xrdap::share::Event as ShareEvent;
 use xrdap::trf;
@@ -16,8 +20,10 @@ use xrdap::watch::{HostFrame, Stats};
 use xrdap::ItemResult;
 use xrdap::WifiStatus;
 
-use super::model::{Csv, Found, ShareState, VarRow, VarTree, Watch};
-use super::panels::{ElfLoaded, SavedWatch};
+use super::csv_viewer::analysis::AnalysisScope;
+use super::csv_viewer::{is_csv_file, CsvViewer};
+use super::model::{Csv, DerivedCurve, Found, MathOp, ShareState, VarRow, VarTree, Watch};
+use super::panels::{ElfLoaded, LiveAnalysisTab, SavedWatch};
 use super::plot::PlotView;
 use super::theme::{self, Choice};
 use super::window_frame;
@@ -27,6 +33,12 @@ const LOG_LINES: usize = 300;
 /// 顶栏左右、上下的内边距。
 const BAR_MARGIN_X: i8 = 16;
 const BAR_MARGIN_Y: i8 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AppMode {
+    Live,
+    Csv,
+}
 
 pub struct App {
     pub(super) ctx: egui::Context,
@@ -68,6 +80,16 @@ pub struct App {
     pub(super) elf_path: String,
     /// 后台正在读的 ELF；读完前不能开始采样
     pub(super) elf_loading: Option<Receiver<ElfLoaded>>,
+    pub(super) flash_follow_elf: bool,
+    pub(super) flash_path: String,
+    pub(super) flash_bin_base: String,
+    pub(super) flash_chip_erase: bool,
+    pub(super) flash_smart_skip: bool,
+    pub(super) flash_reset_after: bool,
+    pub(super) flash_busy: bool,
+    pub(super) flash_progress: Option<FlashProgress>,
+    pub(super) flash_result: Option<Result<FlashReport, String>>,
+    pub(super) flash_cancel: Arc<AtomicBool>,
     /// 等 ELF 读完再恢复的监视项（启动时从设置里读出来的）
     pub(super) restore: Vec<SavedWatch>,
     pub(super) syms: SymbolTable,
@@ -99,10 +121,44 @@ pub struct App {
     pub(super) paused: bool,
     pub(super) plot: PlotView,
     pub(super) csv: Option<Csv>,
+    /// CSV 默认保存目录（空表示每次弹窗选择）
+    pub(super) csv_dir: String,
+    /// CSV 文件名前缀（实际文件名附加本地时间戳，重名时自动加 `_2`、`_3`）
+    pub(super) csv_prefix: String,
+    /// 设好默认目录后点击录制时直接开始、不弹窗
+    pub(super) csv_auto: bool,
+    /// 是否打开 CSV 录制设置浮窗
+    pub(super) csv_settings_open: bool,
 
     pub(super) log: VecDeque<String>,
+    /// 是否打开实时数据分析面板
+    pub(super) analysis_open: bool,
+    pub(super) analysis_tab: LiveAnalysisTab,
+    pub(super) live_analysis_scope: AnalysisScope,
+    /// 两线求差与公式衍生曲线
+    pub(super) derived: Vec<DerivedCurve>,
+    pub(super) diff_a_id: Option<u64>,
+    pub(super) diff_b_id: Option<u64>,
+    pub(super) diff_op: MathOp,
+    pub(super) diff_chart: u8,
+    pub(super) live_formula_name: String,
+    pub(super) live_formula_expr: String,
+    pub(super) live_formula_chart: u8,
+    pub(super) live_formula_error: Option<String>,
+    pub(super) live_fft_id: Option<u64>,
+    pub(super) live_fft_db: bool,
+    pub(super) live_step_id: Option<u64>,
+    pub(super) live_step_ref_id: Option<u64>,
+    pub(super) live_step_target_text: String,
+    pub(super) live_step_settle_pct: f64,
     /// 亮暗主题的选择
     pub(super) theme: Choice,
+    /// 当前主视图：实时调试或离线 CSV 分析
+    pub(super) mode: AppMode,
+    /// 离线 CSV 波形分析视图
+    pub(super) csv_viewer: CsvViewer,
+    /// 最近一次停止录制的 CSV 文件路径（便于一键打开分析）
+    pub(super) last_csv_path: Option<PathBuf>,
 }
 
 impl App {
@@ -171,6 +227,16 @@ impl App {
             radio_aliases: Default::default(),
             elf_path: get("xrdap.elf").unwrap_or_default(),
             elf_loading: None,
+            flash_follow_elf: true,
+            flash_path: String::new(),
+            flash_bin_base: "0x08000000".into(),
+            flash_chip_erase: false,
+            flash_smart_skip: true,
+            flash_reset_after: true,
+            flash_busy: false,
+            flash_progress: None,
+            flash_result: None,
+            flash_cancel: Arc::new(AtomicBool::new(false)),
             restore: Vec::new(),
             syms: SymbolTable::new(),
             vars: Vec::new(),
@@ -202,8 +268,35 @@ impl App {
                 ..Default::default()
             },
             csv: None,
+            csv_dir: get("xrdap.csv_dir").unwrap_or_default(),
+            csv_prefix: get("xrdap.csv_prefix")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "xrdap".into()),
+            csv_auto: get("xrdap.csv_auto").is_none_or(|v| v != "0"),
+            csv_settings_open: false,
             log: VecDeque::new(),
+            analysis_open: false,
+            analysis_tab: LiveAnalysisTab::Stats,
+            live_analysis_scope: AnalysisScope::Window,
+            derived: Vec::new(),
+            diff_a_id: None,
+            diff_b_id: None,
+            diff_op: MathOp::Sub,
+            diff_chart: 1,
+            live_formula_name: String::new(),
+            live_formula_expr: String::new(),
+            live_formula_chart: 1,
+            live_formula_error: None,
+            live_fft_id: None,
+            live_fft_db: false,
+            live_step_id: None,
+            live_step_ref_id: None,
+            live_step_target_text: String::new(),
+            live_step_settle_pct: 0.02,
             theme: Choice::from_key(&get("xrdap.theme").unwrap_or_default()),
+            mode: AppMode::Live,
+            csv_viewer: CsvViewer::new(),
+            last_csv_path: None,
         };
         let saved: Vec<SavedWatch> = get("xrdap.watches")
             .unwrap_or_default()
@@ -432,6 +525,8 @@ impl App {
                 self.radio = None;
                 self.radio_busy = false;
                 self.radio_aliases = Default::default();
+                self.flash_busy = false;
+                self.flash_progress = None;
                 self.core = None;
                 self.core_info.clear();
                 self.core_busy = false;
@@ -466,6 +561,48 @@ impl App {
             Event::Frames(frames) => self.on_frames(frames),
             Event::Stats(s) => self.on_stats(s),
             Event::Stopped => self.on_stopped(),
+            Event::FlashProgress(p) => {
+                self.flash_progress = Some(p);
+            }
+            Event::FlashDone(res) => {
+                self.flash_busy = false;
+                self.flash_progress = None;
+                match &res {
+                    Ok(r) if r.verify_only => self.log(trf!(
+                        "Verify-only PASS: {} ({} KiB), CRC32 0x{:08X}, {:.2}s",
+                        "仅校验通过：{}（{} KiB），CRC32 0x{:08X}，耗时 {:.2}s",
+                        r.chip,
+                        r.flash_kb,
+                        r.crc32_actual,
+                        r.elapsed.as_secs_f32()
+                    )),
+                    Ok(r) => {
+                        let skip_note = if r.sectors_skipped > 0 {
+                            trf!(", {} skipped", "，跳过 {} 扇区", r.sectors_skipped)
+                        } else {
+                            String::new()
+                        };
+                        self.log(trf!(
+                            "Flash & verify PASS: {} ({} KiB), {} bytes, {} sectors{}, CRC32 0x{:08X}, {:.2}s{}",
+                            "烧录与校验通过：{}（{} KiB），写入 {} 字节，擦除 {} 扇区{}，CRC32 0x{:08X}，耗时 {:.2}s{}",
+                            r.chip,
+                            r.flash_kb,
+                            r.bytes_written,
+                            r.sectors_erased,
+                            skip_note,
+                            r.crc32_actual,
+                            r.elapsed.as_secs_f32(),
+                            if r.reset_done {
+                                tr(", reset and running", "，已复位运行")
+                            } else {
+                                ""
+                            }
+                        ));
+                    }
+                    Err(e) => self.log(trf!("Flash failed: {e}", "烧录/校验失败：{e}")),
+                }
+                self.flash_result = Some(res);
+            }
         }
     }
 
@@ -587,6 +724,11 @@ impl App {
                 theme::path_label(ui, "XRDAP / HOST");
                 ui.label(RichText::new("XR-DAP").text_style(egui::TextStyle::Heading));
             });
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.selectable_value(&mut self.mode, AppMode::Live, tr("Live Debug", "实时调试"));
+            ui.selectable_value(&mut self.mode, AppMode::Csv, tr("CSV Analysis", "CSV 分析"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 window_frame::window_buttons(ui);
                 ui.separator();
@@ -600,6 +742,10 @@ impl App {
             });
         });
     }
+    pub(super) fn open_csv_in_viewer(&mut self, path: PathBuf) {
+        self.csv_viewer.load_paths(&[path]);
+        self.mode = AppMode::Csv;
+    }
 }
 
 impl eframe::App for App {
@@ -608,6 +754,18 @@ impl eframe::App for App {
             self.handle(ev);
         }
         self.poll_elf();
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .filter(|p| is_csv_file(p))
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.csv_viewer.load_paths(&dropped);
+            self.mode = AppMode::Csv;
+        }
         let p = theme::Palette::of(ctx.theme());
         // 导航栏兼标题栏：paper-raised 加底部一条 line
         egui::TopBottomPanel::top("bar")
@@ -617,58 +775,82 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(BAR_MARGIN_X, BAR_MARGIN_Y)),
             )
             .show(ctx, |ui| self.ui_bar(ui));
-        // 页脚的位置放日志：paper-sunken 加顶部一条 line
-        egui::TopBottomPanel::bottom("log")
-            .resizable(true)
-            .default_height(110.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.sunken)
-                    .inner_margin(egui::Margin::symmetric(16, 8)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for l in &self.log {
-                            ui.label(RichText::new(l).monospace().small());
-                        }
-                    });
+        if self.mode == AppMode::Csv {
+            self.csv_viewer.show(ctx);
+        } else {
+            // 页脚的位置放日志：paper-sunken 加顶部一条 line
+            egui::TopBottomPanel::bottom("log")
+                .resizable(true)
+                .default_height(110.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.sunken)
+                        .inner_margin(egui::Margin::symmetric(16, 8)),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for l in &self.log {
+                                ui.label(RichText::new(l).monospace().small());
+                            }
+                        });
+                });
+            if self.analysis_open {
+                egui::TopBottomPanel::bottom("live_analysis")
+                    .resizable(true)
+                    .default_height(200.0)
+                    .height_range(120.0..=400.0)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(p.raised)
+                            .inner_margin(egui::Margin::symmetric(16, 8)),
+                    )
+                    .show(ctx, |ui| self.ui_live_analysis(ui));
+            }
+            egui::SidePanel::left("left")
+                .resizable(true)
+                .default_width(320.0)
+                .width_range(260.0..=520.0)
+                .show(ctx, |ui| {
+                    // 屏幕矮时整栏滚动；高度够时变量列表占满剩下的空间
+                    let h = ui.available_height();
+                    egui::ScrollArea::vertical()
+                        .id_salt("left")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.left_view = (ui.min_rect().top(), h);
+                            ui.add_space(8.0);
+                            theme::card(ui, |ui| self.ui_connection(ui));
+                            ui.add_space(8.0);
+                            theme::card(ui, |ui| self.ui_elf(ui));
+                            ui.add_space(8.0);
+                            theme::card(ui, |ui| self.ui_flash(ui));
+                            ui.add_space(8.0);
+                            theme::card(ui, |ui| self.ui_vars(ui));
+                        });
+                });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                self.ui_controls(ui);
+                ui.separator();
+                let h = (ui.available_height() * 0.38).max(80.0);
+                ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| {
+                    ui.set_max_height(h);
+                    self.ui_watches(ui);
+                });
+                ui.separator();
+                self.ui_plot(ui);
             });
-        egui::SidePanel::left("left")
-            .resizable(true)
-            .default_width(320.0)
-            .width_range(260.0..=520.0)
-            .show(ctx, |ui| {
-                // 屏幕矮时整栏滚动；高度够时变量列表占满剩下的空间
-                let h = ui.available_height();
-                egui::ScrollArea::vertical()
-                    .id_salt("left")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        self.left_view = (ui.min_rect().top(), h);
-                        ui.add_space(8.0);
-                        theme::card(ui, |ui| self.ui_connection(ui));
-                        ui.add_space(8.0);
-                        theme::card(ui, |ui| self.ui_elf(ui));
-                        ui.add_space(8.0);
-                        theme::card(ui, |ui| self.ui_vars(ui));
-                    });
-            });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            self.ui_controls(ui);
-            ui.separator();
-            let h = (ui.available_height() * 0.38).max(80.0);
-            ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| {
-                ui.set_max_height(h);
-                self.ui_watches(ui);
-            });
-            ui.separator();
-            self.ui_plot(ui);
-        });
-        self.ui_tree(ctx);
-        if self.sampling || self.starting || self.connecting || self.target_busy || self.radio_busy
+            self.ui_tree(ctx);
+            self.ui_csv_settings(ctx);
+        }
+        if self.sampling
+            || self.starting
+            || self.connecting
+            || self.target_busy
+            || self.radio_busy
+            || self.flash_busy
         {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
@@ -695,6 +877,9 @@ impl eframe::App for App {
         storage.set_string("xrdap.window", self.window_s.to_string());
         storage.set_string("xrdap.normalize", u8::from(self.plot.normalize).to_string());
         storage.set_string("xrdap.user_only", u8::from(self.user_only).to_string());
+        storage.set_string("xrdap.csv_dir", self.csv_dir.clone());
+        storage.set_string("xrdap.csv_prefix", self.csv_prefix.clone());
+        storage.set_string("xrdap.csv_auto", u8::from(self.csv_auto).to_string());
         let watches: Vec<String> = self
             .watches
             .iter()

@@ -168,7 +168,8 @@ impl App {
                 });
             });
         if let Some(i) = remove {
-            self.watches.remove(i);
+            let removed = self.watches.remove(i);
+            self.prune_derived_for(removed.id);
         }
         for i in writes {
             if !self.usable() {

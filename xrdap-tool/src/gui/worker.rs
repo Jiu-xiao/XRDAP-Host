@@ -1,13 +1,17 @@
 //! 后台线程：独占探针，执行界面发来的命令，把结果和采样帧送回界面。
 //! 界面线程不直接碰探针，USB/串口/TCP 的阻塞读写都在这里。
 
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use xrdap::addr::Spec;
 use xrdap::cortex::{self, AfterReset, CoreStatus};
 use xrdap::dap::Probe;
 use xrdap::expr::Target;
+use xrdap::flash::{self, FlashOptions, FlashPhase, FlashProgress, FlashReport};
 use xrdap::lang::tr;
 use xrdap::open::{self, OpenOptions};
 use xrdap::share::{Event as ShareEvent, Protocol, Share};
@@ -57,6 +61,19 @@ pub enum Cmd {
     RadioSetAlias(u8, String),
     RadioClear(Option<u8>),
     RadioPair(Option<u8>),
+    /// 烧录并回读校验 STM32F4 固件（有线/无线均可）
+    Flash {
+        path: PathBuf,
+        bin_base: u32,
+        opts: FlashOptions,
+        cancel: Arc<AtomicBool>,
+    },
+    /// 仅回读校验 STM32F4 Flash 与固件镜像是否一致（不擦除不写入）
+    Verify {
+        path: PathBuf,
+        bin_base: u32,
+        cancel: Arc<AtomicBool>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +159,8 @@ pub enum Event {
         slot: Option<u8>,
         link_id: u32,
     },
+    FlashProgress(FlashProgress),
+    FlashDone(Result<FlashReport, String>),
 }
 
 fn failed(op: Op, msg: impl Into<String>) -> Event {
@@ -375,6 +394,7 @@ pub fn run(
                         | Cmd::RadioClear(_)
                         | Cmd::RadioPair(_) => failed(Op::Radio, msg),
                         Cmd::Start { .. } => failed(Op::Sample, msg),
+                        Cmd::Flash { .. } | Cmd::Verify { .. } => Event::FlashDone(Err(msg.into())),
                         _ => failed(Op::Read, msg),
                     });
                     continue;
@@ -703,6 +723,73 @@ pub fn run(
                     }
                 }
                 None => send(failed(Op::Radio, not_connected())),
+            },
+            Cmd::Flash {
+                path,
+                bin_base,
+                opts,
+                cancel,
+            } => match probe.as_mut() {
+                Some(p) if target_attached => {
+                    let image = match flash::load_image(&path, bin_base) {
+                        Ok(img) => img,
+                        Err(e) => {
+                            send(Event::FlashDone(Err(e.to_string())));
+                            continue;
+                        }
+                    };
+                    let mut last_phase: Option<FlashPhase> = None;
+                    let mut last_send = Instant::now() - Duration::from_secs(1);
+                    let res = flash::flash_stm32f4(p, &image, opts, &cancel, |prog| {
+                        let phase_changed = last_phase != Some(prog.phase);
+                        if phase_changed
+                            || prog.fraction >= 0.99
+                            || last_send.elapsed() >= Duration::from_millis(50)
+                        {
+                            last_phase = Some(prog.phase);
+                            last_send = Instant::now();
+                            send(Event::FlashProgress(prog));
+                        }
+                    })
+                    .map_err(|e| e.to_string());
+                    send(poll_core(p));
+                    send(Event::FlashDone(res));
+                }
+                Some(_) => send(Event::FlashDone(Err(no_target().into()))),
+                None => send(Event::FlashDone(Err(not_connected().into()))),
+            },
+            Cmd::Verify {
+                path,
+                bin_base,
+                cancel,
+            } => match probe.as_mut() {
+                Some(p) if target_attached => {
+                    let image = match flash::load_image(&path, bin_base) {
+                        Ok(img) => img,
+                        Err(e) => {
+                            send(Event::FlashDone(Err(e.to_string())));
+                            continue;
+                        }
+                    };
+                    let mut last_phase: Option<FlashPhase> = None;
+                    let mut last_send = Instant::now() - Duration::from_secs(1);
+                    let res = flash::verify_stm32f4(p, &image, &cancel, |prog| {
+                        let phase_changed = last_phase != Some(prog.phase);
+                        if phase_changed
+                            || prog.fraction >= 0.99
+                            || last_send.elapsed() >= Duration::from_millis(50)
+                        {
+                            last_phase = Some(prog.phase);
+                            last_send = Instant::now();
+                            send(Event::FlashProgress(prog));
+                        }
+                    })
+                    .map_err(|e| e.to_string());
+                    send(poll_core(p));
+                    send(Event::FlashDone(res));
+                }
+                Some(_) => send(Event::FlashDone(Err(no_target().into()))),
+                None => send(Event::FlashDone(Err(not_connected().into()))),
             },
             Cmd::Start {
                 targets,
