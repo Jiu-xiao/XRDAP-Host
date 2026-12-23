@@ -25,6 +25,21 @@ impl Series {
         self.pts.clear();
     }
 
+    pub fn has_points(&self) -> bool {
+        !self.pts.is_empty()
+    }
+
+    /// 收集 `[t0, t1]` 范围内的所有有限时间戳（用于构建多变量对齐快照）。
+    pub fn timestamps_in_range(&self, t0: f64, t1: f64, out: &mut Vec<f64>) {
+        let start = self.pts.partition_point(|p| p[0] < t0);
+        let end = self.pts.partition_point(|p| p[0] <= t1);
+        for &p in self.pts.range(start..end) {
+            if p[0].is_finite() {
+                out.push(p[0]);
+            }
+        }
+    }
+
     /// 提取 `[t0, t1]` 范围内的 `(ts, vs)` 切片，供 FFT 等分析使用。
     pub fn slice_xy(&self, t0: f64, t1: f64) -> (Vec<f64>, Vec<f64>) {
         let start = self.pts.partition_point(|p| p[0] < t0);

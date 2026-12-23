@@ -36,7 +36,7 @@ fn parse_u32_addr(text: &str) -> Result<u32, String> {
 }
 
 impl App {
-    pub(crate) fn start_flash(&mut self) {
+    fn resolve_flash_image(&mut self) -> Option<(PathBuf, u32)> {
         let raw_path = if self.flash_follow_elf {
             self.elf_path.trim().to_string()
         } else {
@@ -50,7 +50,7 @@ impl App {
                 )
                 .into(),
             );
-            return;
+            return None;
         }
         let path = PathBuf::from(&raw_path);
         let is_bin = path
@@ -62,16 +62,23 @@ impl App {
                 Ok(a) => a,
                 Err(e) => {
                     self.log(e);
-                    return;
+                    return None;
                 }
             }
         } else {
             xrdap::flash::FLASH_BASE_ADDR
         };
         if self.sampling || self.starting {
-            self.log(tr("Stop sampling before flashing", "烧录前请先停止采样").into());
-            return;
+            self.log(tr("Stop sampling before flashing", "烧录/校验前请先停止采样").into());
+            return None;
         }
+        Some((path, bin_base))
+    }
+
+    pub(crate) fn start_flash(&mut self) {
+        let Some((path, bin_base)) = self.resolve_flash_image() else {
+            return;
+        };
         self.flash_cancel.store(false, Ordering::Relaxed);
         self.flash_busy = true;
         self.flash_progress = None;
@@ -79,6 +86,7 @@ impl App {
         let opts = FlashOptions {
             chip_erase: self.flash_chip_erase,
             reset_after: self.flash_reset_after,
+            smart_skip: self.flash_smart_skip,
         };
         self.log(trf!(
             "Flashing {} (with read-back verify)...",
@@ -89,6 +97,26 @@ impl App {
             path,
             bin_base,
             opts,
+            cancel: self.flash_cancel.clone(),
+        });
+    }
+
+    pub(crate) fn start_verify(&mut self) {
+        let Some((path, bin_base)) = self.resolve_flash_image() else {
+            return;
+        };
+        self.flash_cancel.store(false, Ordering::Relaxed);
+        self.flash_busy = true;
+        self.flash_progress = None;
+        self.flash_result = None;
+        self.log(trf!(
+            "Verifying {} (read-only)...",
+            "开始回读校验 {}……",
+            path.display()
+        ));
+        self.send(Cmd::Verify {
+            path,
+            bin_base,
             cancel: self.flash_cancel.clone(),
         });
     }
@@ -158,6 +186,16 @@ impl App {
                         "Off by default: only sectors touched by the firmware are erased",
                         "默认关闭：仅擦除固件覆盖的扇区，速度更快",
                     ));
+                ui.add_enabled_ui(!self.flash_chip_erase, |ui| {
+                    ui.checkbox(
+                        &mut self.flash_smart_skip,
+                        tr("Skip unchanged sectors", "跳过未变化扇区"),
+                    )
+                    .on_hover_text(tr(
+                        "Compares each sector before erasing; skips erase/write for identical sectors",
+                        "擦除前先比对扇区，内容一致时直接跳过擦除与写入（无线烧录更省时且减磨损）",
+                    ));
+                });
             });
         });
 
@@ -180,16 +218,29 @@ impl App {
                     self.flash_cancel.store(true, Ordering::Relaxed);
                 }
                 ui.add(egui::Spinner::new());
-            } else if ui
-                .add_enabled(can_flash, egui::Button::new(tr("Flash & verify", "烧录并校验")))
-                .on_disabled_hover_text(disabled_tip)
-                .on_hover_text(tr(
-                    "Programs STM32F4 Flash over USB or wireless RadioLink, verifies every word + CRC-32",
-                    "经有线 USB 或无线 RadioLink 烧录 STM32F4 Flash，并逐字回读 + CRC-32 校验",
-                ))
-                .clicked()
-            {
-                self.start_flash();
+            } else {
+                if ui
+                    .add_enabled(can_flash, egui::Button::new(tr("Flash & verify", "烧录并校验")))
+                    .on_disabled_hover_text(disabled_tip)
+                    .on_hover_text(tr(
+                        "Programs STM32F4 Flash over USB or wireless RadioLink, verifies every word + CRC-32",
+                        "经有线 USB 或无线 RadioLink 烧录 STM32F4 Flash，并逐字回读 + CRC-32 校验",
+                    ))
+                    .clicked()
+                {
+                    self.start_flash();
+                }
+                if ui
+                    .add_enabled(can_flash, egui::Button::new(tr("Verify only", "仅校验")))
+                    .on_disabled_hover_text(disabled_tip)
+                    .on_hover_text(tr(
+                        "Read-only compare of Flash against firmware image (no erase or write)",
+                        "仅回读比对 Flash 与固件镜像（不解锁、不擦除、不写入）",
+                    ))
+                    .clicked()
+                {
+                    self.start_verify();
+                }
             }
         });
 
@@ -202,14 +253,29 @@ impl App {
                     let p = theme::Palette::current(ui);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("PASS").strong().color(p.pass));
-                        ui.label(
-                            RichText::new(trf!(
-                                "{} ({} KiB) · {} bytes · {} sectors · CRC32 0x{:08X} · {:.2}s{}",
-                                "{}（{} KiB）· {} 字节 · 擦除 {} 扇区 · CRC32 0x{:08X} · {:.2}s{}",
+                        let detail = if r.verify_only {
+                            trf!(
+                                "{} ({} KiB) · Verify only · CRC32 0x{:08X} · {:.2}s",
+                                "{}（{} KiB）· 仅校验一致 · CRC32 0x{:08X} · {:.2}s",
+                                r.chip,
+                                r.flash_kb,
+                                r.crc32_actual,
+                                r.elapsed.as_secs_f32()
+                            )
+                        } else {
+                            let skip_note = if r.sectors_skipped > 0 {
+                                trf!(" · {} skipped", " · 跳过 {} 扇区", r.sectors_skipped)
+                            } else {
+                                String::new()
+                            };
+                            trf!(
+                                "{} ({} KiB) · {} bytes · {} sectors{} · CRC32 0x{:08X} · {:.2}s{}",
+                                "{}（{} KiB）· 写入 {} 字节 · 擦除 {} 扇区{} · CRC32 0x{:08X} · {:.2}s{}",
                                 r.chip,
                                 r.flash_kb,
                                 r.bytes_written,
                                 r.sectors_erased,
+                                skip_note,
                                 r.crc32_actual,
                                 r.elapsed.as_secs_f32(),
                                 if r.reset_done {
@@ -217,9 +283,9 @@ impl App {
                                 } else {
                                     ""
                                 }
-                            ))
-                            .small(),
-                        );
+                            )
+                        };
+                        ui.label(RichText::new(detail).small());
                     });
                 }
                 Err(e) => theme::fail(ui, e),

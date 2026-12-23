@@ -257,6 +257,7 @@ impl App {
         let mut csv_on = false;
         let mut csv_off = false;
         let mut clear = false;
+        let mut send_csv = false;
         let mut open_last: Option<PathBuf> = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Period", "周期"));
@@ -355,6 +356,20 @@ impl App {
                     }
                 }
             }
+            let has_points = self.watches.iter().any(|w| w.series.has_points());
+            if ui
+                .add_enabled(
+                    has_points,
+                    egui::Button::new(tr("Send to CSV", "发到 CSV 分析")),
+                )
+                .on_hover_text(tr(
+                    "Snapshot current watch curves directly into CSV Analysis (no disk file needed)",
+                    "将当前实时曲线快照直接发送到 CSV 分析（零磁盘读写，含衍生曲线）",
+                ))
+                .clicked()
+            {
+                send_csv = true;
+            }
             ui.separator();
             ui.label(tr("Window", "窗口"));
             egui::ComboBox::from_id_salt("window")
@@ -403,6 +418,9 @@ impl App {
             for w in &mut self.watches {
                 w.series.clear();
             }
+        }
+        if send_csv {
+            self.send_live_to_csv();
         }
         if let Some(last) = open_last {
             self.open_csv_in_viewer(last);

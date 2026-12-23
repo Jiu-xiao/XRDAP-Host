@@ -19,8 +19,8 @@ use super::model::MathOp;
 use super::theme::{self, Palette};
 use super::widgets::{fill_width, right_to_left_row};
 use analysis::{
-    compute_sma, compute_stats, compute_window_fft, eval_formula, fmt_num, fmt_x, nice_ticks,
-    FftResult,
+    compute_sma, compute_stats, compute_step_response, compute_window_fft, eval_formula, fmt_num,
+    fmt_x, nice_ticks, AnalysisScope, FftResult,
 };
 use parser::{load_csv_path, lower_bound, nearest_index, sample_dataset, Dataset};
 
@@ -28,11 +28,7 @@ const MAX_ZOOM_UNDO: usize = 50;
 const SMOOTH_OPTIONS: &[usize] = &[0, 3, 5, 9, 15, 25, 51, 101];
 const MINIMAP_HEIGHT: f32 = 52.0;
 
-const LIGHT_EXTRA_COLORS: [Color32; 12] = [
-    Color32::from_rgb(0x7a, 0x5c, 0x00),
-    Color32::from_rgb(0x00, 0x65, 0x73),
-    Color32::from_rgb(0xa1, 0x20, 0x6f),
-    Color32::from_rgb(0x2a, 0x6e, 0x1b),
+const LIGHT_EXTRA_COLORS: [Color32; 8] = [
     Color32::from_rgb(0x1d, 0x4e, 0xd8),
     Color32::from_rgb(0xb9, 0x1c, 0x1c),
     Color32::from_rgb(0x6d, 0x28, 0xd9),
@@ -43,11 +39,7 @@ const LIGHT_EXTRA_COLORS: [Color32; 12] = [
     Color32::from_rgb(0x33, 0x41, 0x55),
 ];
 
-const DARK_EXTRA_COLORS: [Color32; 12] = [
-    Color32::from_rgb(0xff, 0xd8, 0x4d),
-    Color32::from_rgb(0x4f, 0xdd, 0xed),
-    Color32::from_rgb(0xff, 0x85, 0xcb),
-    Color32::from_rgb(0x8b, 0xe3, 0x6a),
+const DARK_EXTRA_COLORS: [Color32; 8] = [
     Color32::from_rgb(0x60, 0xa5, 0xfa),
     Color32::from_rgb(0xf8, 0x71, 0x71),
     Color32::from_rgb(0xc0, 0x84, 0xfc),
@@ -59,10 +51,17 @@ const DARK_EXTRA_COLORS: [Color32; 12] = [
 ];
 
 fn series_color(idx: usize, dark: bool) -> Color32 {
-    if dark {
-        DARK_EXTRA_COLORS[idx % DARK_EXTRA_COLORS.len()]
+    let base = if dark { &theme::DARK } else { &theme::LIGHT };
+    let extra = if dark {
+        &DARK_EXTRA_COLORS
     } else {
-        LIGHT_EXTRA_COLORS[idx % LIGHT_EXTRA_COLORS.len()]
+        &LIGHT_EXTRA_COLORS
+    };
+    let slot = idx % (base.ch.len() + extra.len());
+    if slot < base.ch.len() {
+        base.ch[slot]
+    } else {
+        extra[slot - base.ch.len()]
     }
 }
 
@@ -100,6 +99,7 @@ pub enum LineStyle {
 pub enum DrawerTab {
     Stats,
     Fft,
+    Step,
     Diff,
     Raw,
 }
@@ -211,11 +211,17 @@ pub struct CsvViewer {
     sidebar_open: bool,
     drawer_open: bool,
     drawer_tab: DrawerTab,
+    analysis_scope: AnalysisScope,
     raw_dataset_id: Option<u64>,
 
     fft_series_id: Option<u64>,
     fft_db: bool,
     fft_cache: Option<FftCache>,
+
+    step_series_id: Option<u64>,
+    step_ref_id: Option<u64>,
+    step_target_text: String,
+    step_settle_pct: f64,
 
     diff_a_id: Option<u64>,
     diff_b_id: Option<u64>,
@@ -271,10 +277,15 @@ impl CsvViewer {
             sidebar_open: true,
             drawer_open: false,
             drawer_tab: DrawerTab::Stats,
+            analysis_scope: AnalysisScope::Window,
             raw_dataset_id: None,
             fft_series_id: None,
             fft_db: false,
             fft_cache: None,
+            step_series_id: None,
+            step_ref_id: None,
+            step_target_text: String::new(),
+            step_settle_pct: 0.02,
             diff_a_id: None,
             diff_b_id: None,
             diff_op: MathOp::Sub,
@@ -334,6 +345,34 @@ impl CsvViewer {
         self.status_msg = Some(tr("Loaded built-in sample data", "已加载示例波形数据").into());
     }
 
+    /// 导入从实时调试构建的内存快照 `Dataset`（零磁盘读写）。
+    pub fn push_live_dataset(&mut self, mut ds: Dataset) {
+        let id = self.next_dataset_id;
+        self.next_dataset_id += 1;
+        ds.id = id;
+        let ds_name = ds.name.clone();
+        let prev_len = self.series.len();
+        self.push_dataset(ds);
+        self.raw_dataset_id = Some(id);
+        self.formula_dataset_id = Some(id);
+        if let Some(first_vis) = self.series[prev_len..]
+            .iter()
+            .find(|s| s.visible)
+            .or_else(|| self.series[prev_len..].first())
+            .map(|s| s.id)
+        {
+            self.fft_series_id = Some(first_vis);
+            self.step_series_id = Some(first_vis);
+        }
+        self.reset_view(false);
+        self.formula_error = None;
+        self.error_msg = None;
+        self.status_msg = Some(trf!(
+            "Imported live snapshot: {ds_name}",
+            "已导入实时曲线快照：{ds_name}"
+        ));
+    }
+
     fn push_dataset(&mut self, ds: Dataset) {
         let ds_id = ds.id;
         let multi = !self.datasets.is_empty();
@@ -382,8 +421,36 @@ impl CsvViewer {
         if self.fft_series_id.is_none() {
             self.fft_series_id = self.series.iter().find(|s| s.visible).map(|s| s.id);
         }
+        if self.step_series_id.is_none() {
+            self.step_series_id = self.series.iter().find(|s| s.visible).map(|s| s.id);
+        }
         self.datasets.push(ds);
         self.fft_cache = None;
+    }
+
+    fn prune_series_refs(&mut self) {
+        let has = |series: &[CsvSeries], sid: u64| series.iter().any(|s| s.id == sid);
+        if self
+            .fft_series_id
+            .is_some_and(|sid| !has(&self.series, sid))
+        {
+            self.fft_series_id = self.series.iter().find(|s| s.visible).map(|s| s.id);
+        }
+        if self
+            .step_series_id
+            .is_some_and(|sid| !has(&self.series, sid))
+        {
+            self.step_series_id = self.series.iter().find(|s| s.visible).map(|s| s.id);
+        }
+        if self.step_ref_id.is_some_and(|sid| !has(&self.series, sid)) {
+            self.step_ref_id = None;
+        }
+        if self.diff_a_id.is_some_and(|sid| !has(&self.series, sid)) {
+            self.diff_a_id = None;
+        }
+        if self.diff_b_id.is_some_and(|sid| !has(&self.series, sid)) {
+            self.diff_b_id = None;
+        }
     }
 
     fn remove_dataset(&mut self, ds_id: u64) {
@@ -395,24 +462,7 @@ impl CsvViewer {
         if self.formula_dataset_id == Some(ds_id) {
             self.formula_dataset_id = self.datasets.first().map(|d| d.id);
         }
-        if self
-            .fft_series_id
-            .is_some_and(|sid| !self.series.iter().any(|s| s.id == sid))
-        {
-            self.fft_series_id = self.series.iter().find(|s| s.visible).map(|s| s.id);
-        }
-        if self
-            .diff_a_id
-            .is_some_and(|sid| !self.series.iter().any(|s| s.id == sid))
-        {
-            self.diff_a_id = None;
-        }
-        if self
-            .diff_b_id
-            .is_some_and(|sid| !self.series.iter().any(|s| s.id == sid))
-        {
-            self.diff_b_id = None;
-        }
+        self.prune_series_refs();
         self.fft_cache = None;
         self.reset_view(false);
     }
@@ -428,6 +478,8 @@ impl CsvViewer {
         self.formula_dataset_id = None;
         self.fft_series_id = None;
         self.fft_cache = None;
+        self.step_series_id = None;
+        self.step_ref_id = None;
         self.diff_a_id = None;
         self.diff_b_id = None;
         self.diff_error = None;
@@ -705,24 +757,7 @@ impl CsvViewer {
                 }
             }
         }
-        if self
-            .fft_series_id
-            .is_some_and(|sid| !self.series.iter().any(|s| s.id == sid))
-        {
-            self.fft_series_id = self.series.iter().find(|s| s.visible).map(|s| s.id);
-        }
-        if self
-            .diff_a_id
-            .is_some_and(|sid| !self.series.iter().any(|s| s.id == sid))
-        {
-            self.diff_a_id = None;
-        }
-        if self
-            .diff_b_id
-            .is_some_and(|sid| !self.series.iter().any(|s| s.id == sid))
-        {
-            self.diff_b_id = None;
-        }
+        self.prune_series_refs();
     }
 
     fn visible_y_bounds(&mut self, axis: Option<Axis>) -> (f64, f64) {
@@ -788,8 +823,7 @@ impl CsvViewer {
             .frame(
                 egui::Frame::new()
                     .fill(p.paper)
-                    .stroke(Stroke::new(1.0_f32, p.line))
-                    .inner_margin(Margin::symmetric(12, 6)),
+                    .inner_margin(Margin::symmetric(16, 8)),
             )
             .show(ctx, |ui| self.ui_toolbar(ui, ctx));
 
@@ -800,8 +834,8 @@ impl CsvViewer {
                 .width_range(220.0..=460.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(p.raised)
-                        .inner_margin(Margin::same(10)),
+                        .fill(p.paper)
+                        .inner_margin(Margin::symmetric(10, 8)),
                 )
                 .show(ctx, |ui| self.ui_sidebar(ui));
         }
@@ -814,8 +848,7 @@ impl CsvViewer {
                 .frame(
                     egui::Frame::new()
                         .fill(p.raised)
-                        .stroke(Stroke::new(1.0_f32, p.line))
-                        .inner_margin(Margin::same(10)),
+                        .inner_margin(Margin::symmetric(16, 8)),
                 )
                 .show(ctx, |ui| self.ui_drawer(ui));
         }
@@ -824,7 +857,7 @@ impl CsvViewer {
             .frame(
                 egui::Frame::new()
                     .fill(p.paper)
-                    .inner_margin(Margin::same(10)),
+                    .inner_margin(Margin::symmetric(16, 10)),
             )
             .show(ctx, |ui| {
                 if self.datasets.is_empty() {
@@ -1068,15 +1101,32 @@ impl CsvViewer {
                     .color(p.ink_muted),
                 );
                 ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    let w = 240.0;
-                    ui.add_space(((ui.available_width() - w) * 0.5).max(0.0));
-                    if theme::primary_button(ui, tr("Open CSV…", "打开 CSV…")).clicked() {
-                        self.open_file_dialog();
-                    }
-                    if ui.button(tr("Load sample", "加载示例波形")).clicked() {
-                        self.load_sample();
-                    }
+                let open_text = tr("Open CSV…", "打开 CSV…");
+                let sample_text = tr("Load sample", "加载示例波形");
+                let btn_font = ui.style().text_styles[&egui::TextStyle::Button].clone();
+                let open_w = ui
+                    .painter()
+                    .layout_no_wrap(open_text.into(), btn_font.clone(), p.on_ink)
+                    .size()
+                    .x
+                    + 32.0;
+                let sample_w = ui
+                    .painter()
+                    .layout_no_wrap(sample_text.into(), btn_font, p.ink)
+                    .size()
+                    .x
+                    + ui.spacing().button_padding.x * 2.0
+                    + 4.0;
+                let total_w = open_w + ui.spacing().item_spacing.x + sample_w;
+                ui.allocate_ui(Vec2::new(total_w, 36.0), |ui| {
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(ui, open_text).clicked() {
+                            self.open_file_dialog();
+                        }
+                        if ui.button(sample_text).clicked() {
+                            self.load_sample();
+                        }
+                    });
                 });
             });
         });
@@ -1103,7 +1153,7 @@ impl CsvViewer {
                     for ds in &mut self.datasets {
                         theme::card(ui, |ui| {
                             ui.set_max_width(ui.available_width());
-                            compact_rtl_row(ui, 20.0, |ui| {
+                            compact_rtl_row(ui, 22.0, |ui| {
                                 if ui
                                     .small_button("×")
                                     .on_hover_text(tr("Remove file", "移除文件"))
@@ -1182,185 +1232,192 @@ impl CsvViewer {
                 }
 
                 ui.add_space(8.0);
-                theme::path_label(ui, "CSV / SIGNALS");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.col_filter)
-                        .hint_text(tr("Filter signals…", "搜索列名…"))
-                        .desired_width(fill_width(ui)),
-                );
-                ui.horizontal(|ui| {
-                    if ui.small_button(tr("All", "全选")).clicked() {
-                        let q = self.col_filter.to_ascii_lowercase();
-                        for s in &mut self.series {
-                            if q.is_empty()
-                                || s.label.to_ascii_lowercase().contains(&q)
-                                || s.full_name.to_ascii_lowercase().contains(&q)
-                            {
-                                s.visible = true;
-                            }
-                        }
-                    }
-                    if ui.small_button(tr("None", "全不选")).clicked() {
-                        let q = self.col_filter.to_ascii_lowercase();
-                        for s in &mut self.series {
-                            if q.is_empty()
-                                || s.label.to_ascii_lowercase().contains(&q)
-                                || s.full_name.to_ascii_lowercase().contains(&q)
-                            {
-                                s.visible = false;
-                            }
-                        }
-                    }
-                });
-
-                let q = self.col_filter.to_ascii_lowercase();
-                let mut remove_formula = None;
-                let mut axis_changed = false;
-                for s in &mut self.series {
-                    if !q.is_empty()
-                        && !s.label.to_ascii_lowercase().contains(&q)
-                        && !s.full_name.to_ascii_lowercase().contains(&q)
-                    {
-                        continue;
-                    }
-                    let c = s.color(dark);
-                    compact_rtl_row(ui, 22.0, |ui| {
-                        let is_formula = s.formula.is_some();
-                        if is_formula && ui.small_button("×").clicked() {
-                            remove_formula = Some(s.id);
-                        }
-                        let ax_text = match s.axis {
-                            Axis::Left => "L",
-                            Axis::Right => "R",
-                        };
-                        if ui
-                            .small_button(ax_text)
-                            .on_hover_text(tr("Toggle Left / Right Y axis", "切换左 / 右 Y 轴"))
-                            .clicked()
-                        {
-                            s.axis = match s.axis {
-                                Axis::Left => Axis::Right,
-                                Axis::Right => Axis::Left,
-                            };
-                            axis_changed = true;
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.checkbox(&mut s.visible, "");
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                            ui.painter().rect_filled(dot_rect, CornerRadius::ZERO, c);
-                            ui.add(egui::Label::new(RichText::new(&s.label).small()).truncate())
-                                .on_hover_text(match (&s.formula, s.col_index) {
-                                    (Some(expr), _) => format!("{} = {expr}", s.full_name),
-                                    (None, Some(ci)) => format!("c{ci}: {}", s.full_name),
-                                    _ => s.full_name.clone(),
-                                });
-                        });
-                    });
-                }
-                if axis_changed {
-                    self.y_left = None;
-                    self.y_right = None;
-                }
-                if let Some(id) = remove_formula {
-                    self.series.retain(|s| s.id != id);
-                    if self.fft_series_id == Some(id) {
-                        self.fft_series_id = self.series.iter().find(|s| s.visible).map(|s| s.id);
-                    }
-                    self.fft_cache = None;
-                }
-
-                ui.add_space(10.0);
-                theme::path_label(ui, "CSV / FORMULA");
-                if self.datasets.len() > 1 {
-                    let cur_ds = self
-                        .formula_dataset_id
-                        .and_then(|id| self.datasets.iter().find(|d| d.id == id))
-                        .or_else(|| self.datasets.first());
-                    let cur_name = cur_ds.map_or("-", |d| d.name.as_str());
-                    egui::ComboBox::from_id_salt("csv_formula_ds")
-                        .selected_text(truncate_chars(cur_name, 24))
-                        .width(fill_width(ui))
-                        .show_ui(ui, |ui| {
-                            for d in &self.datasets {
-                                ui.selectable_value(
-                                    &mut self.formula_dataset_id,
-                                    Some(d.id),
-                                    &d.name,
-                                );
-                            }
-                        });
-                }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.formula_name)
-                        .hint_text(tr("Name (optional)", "曲线名（可选）"))
-                        .desired_width(fill_width(ui)),
-                );
-                right_to_left_row(ui, |ui| {
-                    let mut submit = ui
-                        .button(tr("Add", "添加"))
-                        .on_hover_text(
-                            "支持 + - * / ^ ()、pi/e/x/i、c0/c1.../列名，以及 abs/sqrt/sin/cos/tan/log/log10/exp/min/max/hypot/clamp/diff/deriv/sma/ema/cum/int/detrend",
-                        )
-                        .clicked();
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.formula_expr)
-                            .hint_text("c1 - c2, deriv(c1), sma(c1,9)")
+                theme::card(ui, |ui| {
+                    ui.set_max_width(ui.available_width());
+                    theme::path_label(ui, "CSV / SIGNALS");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.col_filter)
+                            .hint_text(tr("Filter signals…", "搜索列名…"))
                             .desired_width(fill_width(ui)),
                     );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        submit = true;
-                    }
-                    if submit {
-                        self.add_formula();
-                    }
-                });
-                if let Some(err) = &self.formula_error {
-                    ui.label(RichText::new(err).small().color(Palette::current(ui).fail));
-                }
-
-                ui.add_space(10.0);
-                theme::path_label(ui, "CSV / DISPLAY");
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr("Style", "线型")).small());
-                    for (st, txt) in [
-                        (LineStyle::Line, tr("Line", "折线")),
-                        (LineStyle::Step, tr("Step", "阶梯")),
-                        (LineStyle::Scatter, tr("Dot", "散点")),
-                    ] {
-                        ui.selectable_value(&mut self.line_style, st, txt);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr("Width", "线宽")).small());
-                    ui.spacing_mut().slider_width =
-                        (ui.available_width() - 96.0).clamp(50.0, 150.0);
-                    ui.add(egui::Slider::new(&mut self.line_width, 1.0..=4.0).step_by(0.5));
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr("SMA", "平滑")).small());
-                    let label = if self.smooth_window <= 1 {
-                        tr("Off", "关").to_string()
-                    } else {
-                        format!("{} pt", self.smooth_window)
-                    };
-                    egui::ComboBox::from_id_salt("csv_smooth")
-                        .selected_text(label)
-                        .width(90.0)
-                        .show_ui(ui, |ui| {
-                            for &w in SMOOTH_OPTIONS {
-                                let t = if w <= 1 {
-                                    tr("Off", "关").to_string()
-                                } else {
-                                    format!("{w} pt")
-                                };
-                                ui.selectable_value(&mut self.smooth_window, w, t);
+                    ui.horizontal(|ui| {
+                        if ui.small_button(tr("All", "全选")).clicked() {
+                            let q = self.col_filter.to_ascii_lowercase();
+                            for s in &mut self.series {
+                                if q.is_empty()
+                                    || s.label.to_ascii_lowercase().contains(&q)
+                                    || s.full_name.to_ascii_lowercase().contains(&q)
+                                {
+                                    s.visible = true;
+                                }
                             }
+                        }
+                        if ui.small_button(tr("None", "全不选")).clicked() {
+                            let q = self.col_filter.to_ascii_lowercase();
+                            for s in &mut self.series {
+                                if q.is_empty()
+                                    || s.label.to_ascii_lowercase().contains(&q)
+                                    || s.full_name.to_ascii_lowercase().contains(&q)
+                                {
+                                    s.visible = false;
+                                }
+                            }
+                        }
+                    });
+
+                    let q = self.col_filter.to_ascii_lowercase();
+                    let mut remove_formula = None;
+                    let mut axis_changed = false;
+                    for s in &mut self.series {
+                        if !q.is_empty()
+                            && !s.label.to_ascii_lowercase().contains(&q)
+                            && !s.full_name.to_ascii_lowercase().contains(&q)
+                        {
+                            continue;
+                        }
+                        let c = s.color(dark);
+                        compact_rtl_row(ui, 24.0, |ui| {
+                            let is_formula = s.formula.is_some();
+                            if is_formula && ui.small_button("×").clicked() {
+                                remove_formula = Some(s.id);
+                            }
+                            let ax_text = match s.axis {
+                                Axis::Left => "L",
+                                Axis::Right => "R",
+                            };
+                            if ui
+                                .selectable_label(s.axis == Axis::Right, ax_text)
+                                .on_hover_text(tr("Toggle Left / Right Y axis", "切换左 / 右 Y 轴"))
+                                .clicked()
+                            {
+                                s.axis = match s.axis {
+                                    Axis::Left => Axis::Right,
+                                    Axis::Right => Axis::Left,
+                                };
+                                axis_changed = true;
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.checkbox(&mut s.visible, "");
+                                let (dot_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                ui.painter().rect_filled(dot_rect, CornerRadius::ZERO, c);
+                                ui.add(egui::Label::new(RichText::new(&s.label).small()).truncate())
+                                    .on_hover_text(match (&s.formula, s.col_index) {
+                                        (Some(expr), _) => format!("{} = {expr}", s.full_name),
+                                        (None, Some(ci)) => format!("c{ci}: {}", s.full_name),
+                                        _ => s.full_name.clone(),
+                                    });
+                            });
                         });
+                    }
+                    if axis_changed {
+                        self.y_left = None;
+                        self.y_right = None;
+                    }
+                    if let Some(id) = remove_formula {
+                        self.series.retain(|s| s.id != id);
+                        self.prune_series_refs();
+                        self.fft_cache = None;
+                    }
                 });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.show_grid, tr("Grid", "网格"));
-                    ui.checkbox(&mut self.show_legend, tr("Legend", "图例"));
+
+                ui.add_space(8.0);
+                theme::card(ui, |ui| {
+                    ui.set_max_width(ui.available_width());
+                    theme::path_label(ui, "CSV / FORMULA");
+                    if self.datasets.len() > 1 {
+                        let cur_ds = self
+                            .formula_dataset_id
+                            .and_then(|id| self.datasets.iter().find(|d| d.id == id))
+                            .or_else(|| self.datasets.first());
+                        let cur_name = cur_ds.map_or("-", |d| d.name.as_str());
+                        egui::ComboBox::from_id_salt("csv_formula_ds")
+                            .selected_text(truncate_chars(cur_name, 24))
+                            .width(fill_width(ui))
+                            .show_ui(ui, |ui| {
+                                for d in &self.datasets {
+                                    ui.selectable_value(
+                                        &mut self.formula_dataset_id,
+                                        Some(d.id),
+                                        &d.name,
+                                    );
+                                }
+                            });
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.formula_name)
+                            .hint_text(tr("Name (optional)", "曲线名（可选）"))
+                            .desired_width(fill_width(ui)),
+                    );
+                    right_to_left_row(ui, |ui| {
+                        let mut submit = ui
+                            .button(tr("Add", "添加"))
+                            .on_hover_text(
+                                "支持 + - * / ^ ()、pi/e/x/i、c0/c1.../含 . 列名，以及 abs/sqrt/sin/cos/tan/log/log10/exp/min/max/hypot/clamp/diff/deriv/sma/ema/cum/int/detrend",
+                            )
+                            .clicked();
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.formula_expr)
+                                .hint_text("c1 - c2, deriv(c1), sma(c1,9)")
+                                .desired_width(fill_width(ui)),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
+                        if submit {
+                            self.add_formula();
+                        }
+                    });
+                    if let Some(err) = &self.formula_error {
+                        ui.label(RichText::new(err).small().color(Palette::current(ui).fail));
+                    }
+                });
+
+                ui.add_space(8.0);
+                theme::card(ui, |ui| {
+                    ui.set_max_width(ui.available_width());
+                    theme::path_label(ui, "CSV / DISPLAY");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(tr("Style", "线型")).small());
+                        for (st, txt) in [
+                            (LineStyle::Line, tr("Line", "折线")),
+                            (LineStyle::Step, tr("Step", "阶梯")),
+                            (LineStyle::Scatter, tr("Dot", "散点")),
+                        ] {
+                            ui.selectable_value(&mut self.line_style, st, txt);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tr("Width", "线宽")).small());
+                        ui.spacing_mut().slider_width =
+                            (ui.available_width() - 96.0).clamp(50.0, 150.0);
+                        ui.add(egui::Slider::new(&mut self.line_width, 1.0..=4.0).step_by(0.5));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tr("SMA", "平滑")).small());
+                        let label = if self.smooth_window <= 1 {
+                            tr("Off", "关").to_string()
+                        } else {
+                            format!("{} pt", self.smooth_window)
+                        };
+                        egui::ComboBox::from_id_salt("csv_smooth")
+                            .selected_text(label)
+                            .width(90.0)
+                            .show_ui(ui, |ui| {
+                                for &w in SMOOTH_OPTIONS {
+                                    let t = if w <= 1 {
+                                        tr("Off", "关").to_string()
+                                    } else {
+                                        format!("{w} pt")
+                                    };
+                                    ui.selectable_value(&mut self.smooth_window, w, t);
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.show_grid, tr("Grid", "网格"));
+                        ui.checkbox(&mut self.show_legend, tr("Legend", "图例"));
+                    });
                 });
             });
     }
@@ -1400,7 +1457,7 @@ impl CsvViewer {
                             RichText::new(format!("A: {}", fmt_x(a, span)))
                                 .monospace()
                                 .small()
-                                .color(p.pass),
+                                .color(p.ink),
                         );
                     }
                     if let Some(b) = self.cursor_b {
@@ -1408,7 +1465,7 @@ impl CsvViewer {
                             RichText::new(format!("B: {}", fmt_x(b, span)))
                                 .monospace()
                                 .small()
-                                .color(p.blocked),
+                                .color(p.ink_muted),
                         );
                     }
                     if let (Some(a), Some(b)) = (self.cursor_a, self.cursor_b) {
@@ -1549,7 +1606,7 @@ impl CsvViewer {
         }
 
         self.draw_cursors_and_hover(&clipped, inner, p);
-        self.draw_box_preview(&clipped);
+        self.draw_box_preview(&clipped, p);
 
         if self.show_legend {
             self.draw_legend(painter, inner, dark, p);
@@ -1660,7 +1717,7 @@ impl CsvViewer {
                 self.draw_cursors_and_hover(&clipped, inner, p);
                 if let Some(DragState::BoxSelect { pane_idx, .. }) = self.drag {
                     if pane_idx == Some(idx) {
-                        self.draw_box_preview(&clipped);
+                        self.draw_box_preview(&clipped, p);
                     }
                 }
                 painter.text(
@@ -1934,8 +1991,8 @@ impl CsvViewer {
             }
         }
         for (val, color, label) in [
-            (self.cursor_a, p.pass, "A"),
-            (self.cursor_b, p.blocked, "B"),
+            (self.cursor_a, p.ink, "A"),
+            (self.cursor_b, p.ink_muted, "B"),
         ] {
             if let Some(v) = val {
                 let x = val_to_px(v, self.x_min, self.x_max, inner.left(), inner.right());
@@ -1956,18 +2013,14 @@ impl CsvViewer {
         }
     }
 
-    fn draw_box_preview(&self, painter: &egui::Painter) {
+    fn draw_box_preview(&self, painter: &egui::Painter, p: Palette) {
         if let Some(DragState::BoxSelect { start, cur, .. }) = self.drag {
             let rect = Rect::from_two_pos(start, cur);
-            painter.rect_filled(
-                rect,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(79, 221, 237, 36),
-            );
+            painter.rect_filled(rect, CornerRadius::ZERO, p.ink.gamma_multiply(0.10));
             painter.rect_stroke(
                 rect,
                 CornerRadius::ZERO,
-                Stroke::new(1.0_f32, Color32::from_rgb(0x4f, 0xdd, 0xed)),
+                Stroke::new(1.0_f32, p.ink),
                 StrokeKind::Inside,
             );
         }
@@ -1986,7 +2039,7 @@ impl CsvViewer {
             Pos2::new(inner.right() - box_w - 8.0, inner.top() + 8.0),
             Vec2::new(box_w, box_h),
         );
-        painter.rect_filled(rect, CornerRadius::ZERO, p.paper.gamma_multiply(0.9));
+        painter.rect_filled(rect, CornerRadius::ZERO, p.raised.gamma_multiply(0.95));
         painter.rect_stroke(
             rect,
             CornerRadius::ZERO,
@@ -2053,7 +2106,7 @@ impl CsvViewer {
             .min(inner.bottom() - h - 4.0)
             .max(inner.top() + 4.0);
         let rect = Rect::from_min_size(Pos2::new(tx, ty), Vec2::new(w, h));
-        painter.rect_filled(rect, CornerRadius::ZERO, p.paper.gamma_multiply(0.95));
+        painter.rect_filled(rect, CornerRadius::ZERO, p.raised.gamma_multiply(0.96));
         painter.rect_stroke(
             rect,
             CornerRadius::ZERO,
@@ -2116,7 +2169,7 @@ impl CsvViewer {
             .clamp(inner.left(), inner.right());
         let sel_r = val_to_px(self.x_max, full_lo, full_hi, inner.left(), inner.right())
             .clamp(inner.left(), inner.right());
-        let shade = Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 110 } else { 40 });
+        let shade = p.ink.gamma_multiply(if dark { 0.35 } else { 0.14 });
         if sel_l > inner.left() {
             painter.rect_filled(
                 Rect::from_min_max(inner.left_top(), Pos2::new(sel_l, inner.bottom())),
@@ -2229,26 +2282,63 @@ impl CsvViewer {
         }
     }
 
+    fn active_analysis_range(&self) -> Result<(f64, f64), &'static str> {
+        match self.analysis_scope {
+            AnalysisScope::Window => Ok((self.x_min, self.x_max)),
+            AnalysisScope::Cursors => match (self.cursor_a, self.cursor_b) {
+                (Some(a), Some(b)) if (b - a).abs() > 1e-12 => Ok((a.min(b), a.max(b))),
+                _ => Err(tr(
+                    "Set both A and B cursors first (Cursor mode / M)",
+                    "请先在图中放置 A、B 两个游标（切换到游标模式或按 M）",
+                )),
+            },
+        }
+    }
+
     fn ui_drawer(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        let range = self.active_analysis_range();
+        ui.horizontal_wrapped(|ui| {
+            theme::path_label(ui, "CSV / ANALYSIS");
+            ui.separator();
             for (t, label) in [
                 (DrawerTab::Stats, tr("Stats", "统计表")),
                 (DrawerTab::Fft, tr("FFT Spectrum", "FFT 频谱")),
+                (DrawerTab::Step, tr("Step Response", "阶跃响应")),
                 (DrawerTab::Diff, tr("Diff / Math", "两线求差")),
                 (DrawerTab::Raw, tr("Raw Data", "数据预览")),
             ] {
                 ui.selectable_value(&mut self.drawer_tab, t, label);
             }
+            if matches!(
+                self.drawer_tab,
+                DrawerTab::Stats | DrawerTab::Fft | DrawerTab::Step
+            ) {
+                ui.separator();
+                ui.selectable_value(
+                    &mut self.analysis_scope,
+                    AnalysisScope::Window,
+                    tr("Window", "当前窗口"),
+                );
+                ui.selectable_value(
+                    &mut self.analysis_scope,
+                    AnalysisScope::Cursors,
+                    tr("A–B Cursors", "A–B 游标"),
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("×").clicked() {
                     self.drawer_open = false;
                 }
-                let span = (self.x_max - self.x_min).max(1e-12);
+                let (rx0, rx1, prefix) = match (self.analysis_scope, range) {
+                    (AnalysisScope::Cursors, Ok((a, b))) => (a, b, "A–B"),
+                    _ => (self.x_min, self.x_max, "X"),
+                };
+                let span = (rx1 - rx0).max(1e-12);
                 ui.label(
                     RichText::new(format!(
-                        "X: [{} .. {}]  Δ={}",
-                        fmt_x(self.x_min, span),
-                        fmt_x(self.x_max, span),
+                        "{prefix}: [{} .. {}]  Δ={}",
+                        fmt_x(rx0, span),
+                        fmt_x(rx1, span),
                         fmt_x(span, span)
                     ))
                     .monospace()
@@ -2259,8 +2349,9 @@ impl CsvViewer {
         });
         ui.separator();
         match self.drawer_tab {
-            DrawerTab::Stats => self.ui_stats_tab(ui),
-            DrawerTab::Fft => self.ui_fft_tab(ui),
+            DrawerTab::Stats => self.ui_stats_tab(ui, range),
+            DrawerTab::Fft => self.ui_fft_tab(ui, range),
+            DrawerTab::Step => self.ui_step_tab(ui, range),
             DrawerTab::Diff => self.ui_diff_tab(ui),
             DrawerTab::Raw => self.ui_raw_tab(ui),
         }
@@ -2384,7 +2475,11 @@ impl CsvViewer {
                             Axis::Left => "L",
                             Axis::Right => "R",
                         };
-                        if ui.small_button(ax_text).clicked() {
+                        if ui
+                            .selectable_label(s.axis == Axis::Right, ax_text)
+                            .on_hover_text(tr("Toggle Left / Right Y axis", "切换左 / 右 Y 轴"))
+                            .clicked()
+                        {
                             s.axis = match s.axis {
                                 Axis::Left => Axis::Right,
                                 Axis::Right => Axis::Left,
@@ -2413,17 +2508,20 @@ impl CsvViewer {
         }
         if let Some(id) = remove_id {
             self.series.retain(|s| s.id != id);
-            if self.fft_series_id == Some(id) {
-                self.fft_series_id = self.series.iter().find(|s| s.visible).map(|s| s.id);
-            }
+            self.prune_series_refs();
             self.fft_cache = None;
         }
     }
 
-    fn ui_stats_tab(&mut self, ui: &mut egui::Ui) {
+    fn ui_stats_tab(&mut self, ui: &mut egui::Ui, range: Result<(f64, f64), &'static str>) {
+        let (x0, x1) = match range {
+            Ok(r) => r,
+            Err(hint) => {
+                ui.label(RichText::new(hint).weak().small());
+                return;
+            }
+        };
         let dark = ui.visuals().dark_mode;
-        let x0 = self.x_min;
-        let x1 = self.x_max;
         let smooth = self.smooth_window;
         egui::ScrollArea::both()
             .id_salt("csv_stats_scroll")
@@ -2479,7 +2577,14 @@ impl CsvViewer {
             });
     }
 
-    fn ui_fft_tab(&mut self, ui: &mut egui::Ui) {
+    fn ui_fft_tab(&mut self, ui: &mut egui::Ui, range: Result<(f64, f64), &'static str>) {
+        let (x0, x1) = match range {
+            Ok(r) => r,
+            Err(hint) => {
+                ui.label(RichText::new(hint).weak().small());
+                return;
+            }
+        };
         let p = *Palette::current(ui);
         let dark = ui.visuals().dark_mode;
         if self
@@ -2514,8 +2619,6 @@ impl CsvViewer {
             return;
         };
 
-        let x0 = self.x_min;
-        let x1 = self.x_max;
         let smooth = self.smooth_window;
         let cache_ok = self.fft_cache.as_ref().is_some_and(|c| {
             c.series_id == sid
@@ -2575,7 +2678,7 @@ impl CsvViewer {
         let h = avail.y.max(70.0);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail.x, h), Sense::hover());
         let inner = Rect::from_min_max(
-            Pos2::new(rect.left() + 56.0, rect.top() + 8.0),
+            Pos2::new(rect.left() + 62.0, rect.top() + 8.0),
             Pos2::new(rect.right() - 12.0, rect.bottom() - 20.0),
         );
         if inner.width() < 20.0 || inner.height() < 16.0 || fft.freqs.is_empty() {
@@ -2605,10 +2708,15 @@ impl CsvViewer {
                 y1 = y1.max(v);
             }
         }
-        if !self.fft_db {
-            y0 = 0.0;
-        }
-        let (y0, y1) = pad_y_bounds(y0, y1);
+        let (y0, y1) = if !self.fft_db {
+            if !y1.is_finite() || y1 <= 0.0 {
+                (0.0, 1.0)
+            } else {
+                (0.0, y1 * 1.08)
+            }
+        } else {
+            pad_y_bounds(y0, y1)
+        };
         draw_split_grid(painter, inner, 0.0, fft.f_max, y0, y1, true, true, &p);
 
         let clipped = painter.with_clip_rect(inner);
@@ -2655,9 +2763,24 @@ impl CsvViewer {
                 Pos2::new(px_peak, inner.top()),
                 Pos2::new(px_peak, inner.bottom()),
             ],
-            Stroke::new(1.0_f32, p.fail),
+            Stroke::new(1.0_f32, p.ink),
         );
-        if let Some(pos) = resp.hover_pos().filter(|pos| inner.contains(*pos)) {
+        let hovering = resp.hover_pos().filter(|pos| inner.contains(*pos));
+        if hovering.is_none() {
+            let (pk_x, pk_align) = if px_peak + 24.0 > inner.right() {
+                (px_peak - 3.0, Align2::RIGHT_TOP)
+            } else {
+                (px_peak + 3.0, Align2::LEFT_TOP)
+            };
+            clipped.text(
+                Pos2::new(pk_x, inner.top() + 2.0),
+                pk_align,
+                "PK",
+                FontId::monospace(10.0),
+                p.ink,
+            );
+        }
+        if let Some(pos) = hovering {
             let f_val = px_to_val(pos.x, inner.left(), inner.right(), 0.0, fft.f_max);
             if let Some(idx) = nearest_index(&fft.freqs, true, f_val) {
                 let f_exact = fft.freqs[idx];
@@ -2679,6 +2802,216 @@ impl CsvViewer {
                 );
             }
         }
+    }
+
+    fn ui_step_tab(&mut self, ui: &mut egui::Ui, range: Result<(f64, f64), &'static str>) {
+        let (x0, x1) = match range {
+            Ok(r) => r,
+            Err(hint) => {
+                ui.label(RichText::new(hint).weak().small());
+                return;
+            }
+        };
+        if self.series.is_empty() {
+            ui.label(
+                RichText::new(tr("No numeric series loaded", "暂无可用曲线"))
+                    .weak()
+                    .small(),
+            );
+            return;
+        }
+        if self
+            .step_series_id
+            .is_none_or(|id| !self.series.iter().any(|s| s.id == id))
+        {
+            self.step_series_id = self
+                .series
+                .iter()
+                .find(|s| s.visible)
+                .or_else(|| self.series.first())
+                .map(|s| s.id);
+        }
+        let mut sel = self.step_series_id;
+        let mut ref_sel = self.step_ref_id;
+        let opts: Vec<(u64, String)> = self
+            .series
+            .iter()
+            .map(|s| (s.id, s.label.clone()))
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            let cur_name = sel
+                .and_then(|id| opts.iter().find(|(sid, _)| *sid == id))
+                .map_or("-", |(_, l)| l.as_str());
+            ui.label(RichText::new(tr("Signal", "曲线")).small());
+            egui::ComboBox::from_id_salt("csv_step_series")
+                .selected_text(truncate_chars(cur_name, 26))
+                .width(190.0)
+                .show_ui(ui, |ui| {
+                    for (sid, label) in &opts {
+                        ui.selectable_value(&mut sel, Some(*sid), label);
+                    }
+                });
+            ui.separator();
+            let ref_name = ref_sel
+                .and_then(|id| opts.iter().find(|(sid, _)| *sid == id))
+                .map_or(tr("None", "无"), |(_, l)| l.as_str());
+            ui.label(RichText::new(tr("Ref curve", "参考曲线")).small());
+            egui::ComboBox::from_id_salt("csv_step_ref")
+                .selected_text(truncate_chars(ref_name, 22))
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut ref_sel, None, tr("None", "无"));
+                    for (sid, label) in &opts {
+                        ui.selectable_value(&mut ref_sel, Some(*sid), label);
+                    }
+                });
+            ui.label(RichText::new(tr("Target", "目标值")).small());
+            ui.add(
+                egui::TextEdit::singleline(&mut self.step_target_text)
+                    .hint_text(tr("optional", "可选"))
+                    .desired_width(72.0),
+            );
+            ui.separator();
+            ui.selectable_value(&mut self.step_settle_pct, 0.02, "±2%");
+            ui.selectable_value(&mut self.step_settle_pct, 0.05, "±5%");
+        });
+        self.step_series_id = sel;
+        self.step_ref_id = ref_sel;
+
+        let Some(sid) = sel else {
+            return;
+        };
+        let smooth = self.smooth_window;
+        let (xs, ys) = {
+            let Some(s_pos) = self.series.iter().position(|s| s.id == sid) else {
+                return;
+            };
+            let ds_id = self.series[s_pos].dataset_id;
+            let Some(ds) = self.datasets.iter().find(|d| d.id == ds_id) else {
+                return;
+            };
+            let (i0, i1) = ds.range_indices(x0, x1);
+            let vals = self.series[s_pos].smoothed(smooth);
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+            for i in i0..=i1 {
+                let x = ds.x_arr[i];
+                if ds.is_monotonic_x && (x < x0 || x > x1) {
+                    continue;
+                }
+                if x.is_finite() && vals[i].is_finite() {
+                    xs.push(x);
+                    ys.push(vals[i]);
+                }
+            }
+            (xs, ys)
+        };
+
+        let target_opt = if !self.step_target_text.trim().is_empty() {
+            match self.step_target_text.trim().parse::<f64>() {
+                Ok(v) if v.is_finite() => Some(v),
+                _ => {
+                    theme::fail(
+                        ui,
+                        tr(
+                            "Invalid target value (enter a number)",
+                            "目标值格式无效（请输入数字）",
+                        ),
+                    );
+                    return;
+                }
+            }
+        } else if let Some(rid) = ref_sel {
+            self.series.iter().position(|s| s.id == rid).and_then(|rp| {
+                let ds_id = self.series[rp].dataset_id;
+                let ds = self.datasets.iter().find(|d| d.id == ds_id)?;
+                compute_stats(ds, &self.series[rp].values, x0, x1).map(|st| st.last)
+            })
+        } else {
+            None
+        };
+
+        let res = match compute_step_response(&xs, &ys, target_opt, self.step_settle_pct) {
+            Ok(r) => r,
+            Err(e) => {
+                theme::fail(ui, e);
+                return;
+            }
+        };
+        let p = Palette::current(ui);
+        let span = (res.t_end - res.t_start).max(1e-12);
+        let fmt_opt_t =
+            |v: Option<f64>| v.map_or_else(|| "—".to_string(), |t| format!("{} s", fmt_num(t, 5)));
+        let settle_lbl = format!(
+            "{} (±{:.0}%)",
+            tr("Settle time", "调节时间"),
+            res.settle_pct * 100.0
+        );
+        let rows: Vec<(&str, String)> = vec![
+            (tr("Initial (y0)", "初值 (y0)"), fmt_num(res.y0, 5)),
+            (tr("Steady (y_ss)", "终值 (y_ss)"), fmt_num(res.y_ss, 5)),
+            (tr("Step (Δy)", "阶跃幅值 (Δy)"), fmt_num(res.step, 5)),
+            (
+                tr("Rise time (10%→90%)", "上升时间 (10%→90%)"),
+                fmt_opt_t(res.rise_time),
+            ),
+            (tr("Peak", "峰值"), fmt_num(res.peak_val, 5)),
+            (
+                tr("Peak time (Δtp)", "峰值时间 (Δtp)"),
+                format!("{} s", fmt_num(res.peak_time_rel(), 5)),
+            ),
+            (
+                tr("Overshoot", "超调量"),
+                format!("{:.2} %", res.overshoot_pct),
+            ),
+            (
+                &settle_lbl,
+                res.settle_time.map_or_else(
+                    || tr("Unsettled", "未稳定").into(),
+                    |t| format!("{} s", fmt_num(t, 5)),
+                ),
+            ),
+            (
+                tr("Steady error", "稳态误差"),
+                match (res.steady_err, res.target) {
+                    (Some(e), Some(tgt)) => format!("{} (ref {})", fmt_num(e, 5), fmt_num(tgt, 5)),
+                    _ => "—".into(),
+                },
+            ),
+        ];
+        egui::ScrollArea::vertical()
+            .id_salt("csv_step_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("csv_step_grid")
+                    .striped(true)
+                    .spacing([24.0, 6.0])
+                    .show(ui, |ui| {
+                        for chunk in rows.chunks(3) {
+                            for (k, v) in chunk {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(*k).weak().small());
+                                    ui.label(RichText::new(v).monospace().strong().color(p.ink));
+                                });
+                            }
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} {} · [{}, {}] (Δ={})",
+                        tr("Samples:", "有效点数:"),
+                        res.count,
+                        fmt_x(res.t_start, span),
+                        fmt_x(res.t_end, span),
+                        fmt_x(span, span)
+                    ))
+                    .monospace()
+                    .weak()
+                    .small(),
+                );
+            });
     }
 
     fn ui_raw_tab(&mut self, ui: &mut egui::Ui) {
@@ -2773,26 +3106,29 @@ impl CsvViewer {
             egui::Order::Foreground,
             egui::Id::new("csv_drop_overlay"),
         ));
-        painter.rect_filled(
-            rect,
-            CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(12, 14, 13, 175),
-        );
+        painter.rect_filled(rect, CornerRadius::ZERO, p.paper.gamma_multiply(0.92));
         painter.rect_stroke(
             rect.shrink(16.0),
             CornerRadius::ZERO,
-            Stroke::new(2.0_f32, p.ch[1]),
+            Stroke::new(2.0_f32, p.ink),
             StrokeKind::Inside,
         );
         painter.text(
-            rect.center(),
+            rect.center() - Vec2::new(0.0, 22.0),
+            Align2::CENTER_CENTER,
+            "CSV / DROP",
+            FontId::monospace(12.0),
+            p.ink_muted,
+        );
+        painter.text(
+            rect.center() + Vec2::new(0.0, 6.0),
             Align2::CENTER_CENTER,
             tr(
-                "Drop CSV / TSV / TXT file to open",
-                "松开以打开 CSV / TSV / TXT 文件",
+                "Drop CSV / TSV / TXT / LOG file to open",
+                "松开以打开 CSV / TSV / TXT / LOG 文件",
             ),
             FontId::proportional(20.0),
-            Color32::WHITE,
+            p.ink,
         );
     }
 
@@ -2988,7 +3324,7 @@ impl CsvViewer {
                 ));
             }
         }
-        for (cur, col) in [(self.cursor_a, "#5bd68a"), (self.cursor_b, "#f0b54a")] {
+        for (cur, col) in [(self.cursor_a, ink), (self.cursor_b, muted)] {
             if let Some(c) = cur {
                 let px = left_m + (c - x0) / span_x * pw;
                 out.push_str(&format!(
@@ -3431,6 +3767,11 @@ fn compact_rtl_row<R>(ui: &mut egui::Ui, height: f32, add: impl FnOnce(&mut egui
         size,
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
+            // 覆盖全局 32px 最小交互尺寸，避免紧凑行内的复选框与 L/R 按钮上下被裁切
+            let sp = ui.spacing_mut();
+            sp.interact_size = Vec2::new(18.0, (height - 4.0).max(16.0));
+            sp.button_padding = Vec2::new(5.0, 1.0);
+            sp.item_spacing.x = 6.0;
             let clip = ui.max_rect().intersect(ui.clip_rect());
             ui.set_clip_rect(clip);
             add(ui)

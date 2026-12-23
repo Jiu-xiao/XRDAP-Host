@@ -68,6 +68,12 @@ pub enum Cmd {
         opts: FlashOptions,
         cancel: Arc<AtomicBool>,
     },
+    /// 仅回读校验 STM32F4 Flash 与固件镜像是否一致（不擦除不写入）
+    Verify {
+        path: PathBuf,
+        bin_base: u32,
+        cancel: Arc<AtomicBool>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -388,7 +394,7 @@ pub fn run(
                         | Cmd::RadioClear(_)
                         | Cmd::RadioPair(_) => failed(Op::Radio, msg),
                         Cmd::Start { .. } => failed(Op::Sample, msg),
-                        Cmd::Flash { .. } => Event::FlashDone(Err(msg.into())),
+                        Cmd::Flash { .. } | Cmd::Verify { .. } => Event::FlashDone(Err(msg.into())),
                         _ => failed(Op::Read, msg),
                     });
                     continue;
@@ -735,6 +741,39 @@ pub fn run(
                     let mut last_phase: Option<FlashPhase> = None;
                     let mut last_send = Instant::now() - Duration::from_secs(1);
                     let res = flash::flash_stm32f4(p, &image, opts, &cancel, |prog| {
+                        let phase_changed = last_phase != Some(prog.phase);
+                        if phase_changed
+                            || prog.fraction >= 0.99
+                            || last_send.elapsed() >= Duration::from_millis(50)
+                        {
+                            last_phase = Some(prog.phase);
+                            last_send = Instant::now();
+                            send(Event::FlashProgress(prog));
+                        }
+                    })
+                    .map_err(|e| e.to_string());
+                    send(poll_core(p));
+                    send(Event::FlashDone(res));
+                }
+                Some(_) => send(Event::FlashDone(Err(no_target().into()))),
+                None => send(Event::FlashDone(Err(not_connected().into()))),
+            },
+            Cmd::Verify {
+                path,
+                bin_base,
+                cancel,
+            } => match probe.as_mut() {
+                Some(p) if target_attached => {
+                    let image = match flash::load_image(&path, bin_base) {
+                        Ok(img) => img,
+                        Err(e) => {
+                            send(Event::FlashDone(Err(e.to_string())));
+                            continue;
+                        }
+                    };
+                    let mut last_phase: Option<FlashPhase> = None;
+                    let mut last_send = Instant::now() - Duration::from_secs(1);
+                    let res = flash::verify_stm32f4(p, &image, &cancel, |prog| {
                         let phase_changed = last_phase != Some(prog.phase);
                         if phase_changed
                             || prog.fraction >= 0.99

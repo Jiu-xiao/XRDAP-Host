@@ -24,6 +24,8 @@ const BLOCK_WORDS: usize = 128;
 /// 编程期间临时提高 SWD WAIT 重试次数，避免 STM32F4 字写入等待被误判成失败。
 const FLASH_WAIT_RETRY: u16 = 4000;
 const DEFAULT_WAIT_RETRY: u16 = 100;
+/// 无线/SWD 瞬态块读写故障时的最大尝试次数（含首次）。
+const MAX_BLOCK_RETRIES: usize = 3;
 /// 合并相邻 `PT_LOAD` 段时允许用 `0xFF` 填充的最大间隙。
 const MAX_MERGE_GAP: u32 = 4096;
 
@@ -238,6 +240,8 @@ pub struct FlashOptions {
     pub chip_erase: bool,
     /// 校验 100% 通过后复位并运行目标内核。
     pub reset_after: bool,
+    /// 擦除前先逐扇区比对 Flash，内容完全一致的扇区直接跳过擦除与写入（仅非全片擦除时生效）。
+    pub smart_skip: bool,
 }
 
 impl Default for FlashOptions {
@@ -245,6 +249,7 @@ impl Default for FlashOptions {
         Self {
             chip_erase: false,
             reset_after: true,
+            smart_skip: true,
         }
     }
 }
@@ -279,11 +284,13 @@ pub struct FlashReport {
     pub chip: String,
     pub flash_kb: u32,
     pub sectors_erased: usize,
+    pub sectors_skipped: usize,
     pub bytes_written: usize,
     pub crc32_expected: u32,
     pub crc32_actual: u32,
     pub elapsed: Duration,
     pub reset_done: bool,
+    pub verify_only: bool,
 }
 
 /// STM32F4 扇区描述。
@@ -459,6 +466,231 @@ fn bytes_to_words_le(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+fn sector_overlap(sec: Sector, seg: &FlashSegment) -> Option<(u32, usize, usize)> {
+    let sec_end = sec.start.checked_add(sec.size)?;
+    let seg_end = seg.addr.checked_add(seg.data.len() as u32)?;
+    let start = seg.addr.max(sec.start);
+    let end = seg_end.min(sec_end);
+    if start >= end {
+        return None;
+    }
+    let word_start = ((start - seg.addr) / 4) as usize;
+    let word_end = ((end - seg.addr) / 4) as usize;
+    Some((start, word_start, word_end))
+}
+
+fn prepare_and_validate(probe: &mut Probe, image: &FlashImage) -> Result<ChipInfo> {
+    let (chip, optcr) = identify_stm32f4(probe)?;
+    // 检查 RDP 读保护（0xAA = Level 0 未保护）
+    let rdp = (optcr >> 8) & 0xFF;
+    if rdp != 0xAA {
+        return Err(Error::Target(trf!(
+            "Flash read protection (RDP=0x{rdp:02X}) is enabled; disable it before flashing",
+            "芯片已开启读保护（RDP=0x{rdp:02X}），请先解除保护再烧录"
+        )));
+    }
+    // 检查所有段都在片内 Flash 范围内
+    let flash_end = FLASH_BASE_ADDR + chip.flash_kb * 1024;
+    for seg in &image.segments {
+        let seg_end = seg.addr.checked_add(seg.data.len() as u32).ok_or_else(|| {
+            Error::usage(tr("Segment overflows 32-bit address space", "段地址溢出"))
+        })?;
+        if seg.addr < FLASH_BASE_ADDR || seg_end > flash_end {
+            return Err(Error::usage(trf!(
+                "Segment 0x{:08X}..0x{seg_end:08X} is outside {} Flash (0x{FLASH_BASE_ADDR:08X}..0x{flash_end:08X})",
+                "段 0x{:08X}..0x{seg_end:08X} 超出 {} 的 Flash 范围（0x{FLASH_BASE_ADDR:08X}..0x{flash_end:08X}）",
+                seg.addr,
+                chip.name
+            )));
+        }
+    }
+    Ok(chip)
+}
+
+fn read_block_with_retry(
+    probe: &mut Probe,
+    addr: u32,
+    count: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<u32>> {
+    let mut last_err = None;
+    for attempt in 0..MAX_BLOCK_RETRIES {
+        check_cancel(cancel)?;
+        match probe.read_block_words(addr, count, BLOCK_WORDS) {
+            Ok(words) => return Ok(words),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 < MAX_BLOCK_RETRIES {
+                    let _ = probe.clear_errors();
+                    std::thread::sleep(Duration::from_millis(15 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| Error::Io(tr("Block read failed", "块读取失败").into())))
+}
+
+fn write_block_with_retry(
+    probe: &mut Probe,
+    addr: u32,
+    words: &[u32],
+    err_mask: u32,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let mut cur = 0usize;
+    let mut last_err = None;
+    for attempt in 0..MAX_BLOCK_RETRIES {
+        check_cancel(cancel)?;
+        let cur_addr = addr + (cur * 4) as u32;
+        match probe.write_block_words(cur_addr, &words[cur..], BLOCK_WORDS) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 >= MAX_BLOCK_RETRIES {
+                    break;
+                }
+                let _ = probe.clear_errors();
+                std::thread::sleep(Duration::from_millis(15 * (attempt as u64 + 1)));
+                // 先回读当前块：已成功落盘的字不再重复编程（STM32F4 仅能把 1 写成 0）
+                if let Ok(got) = read_block_with_retry(probe, cur_addr, words.len() - cur, cancel) {
+                    if let Some(off) = words[cur..].iter().zip(&got).position(|(ew, gw)| ew != gw) {
+                        let compatible = words[cur + off..]
+                            .iter()
+                            .zip(&got[off..])
+                            .all(|(&ew, &gw)| (gw & ew) == ew);
+                        if !compatible {
+                            break;
+                        }
+                        cur += off;
+                    } else {
+                        // 数据已全部写入 Flash，只是无线/SWD ACK 丢失
+                        return Ok(());
+                    }
+                }
+                wait_flash_idle(probe, Duration::from_secs(2), err_mask)?;
+                let _ = cortex::write_u32(probe, FLASH_CR, CR_PSIZE_X32 | CR_PG);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| Error::Io(tr("Block write failed", "块写入失败").into())))
+}
+
+fn sector_matches_flash(
+    probe: &mut Probe,
+    sec: Sector,
+    image: &FlashImage,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    for seg in &image.segments {
+        let Some((addr, ws, we)) = sector_overlap(sec, seg) else {
+            continue;
+        };
+        let words = bytes_to_words_le(&seg.data[ws * 4..we * 4]);
+        let mut idx = 0usize;
+        while idx < words.len() {
+            check_cancel(cancel)?;
+            let n = (words.len() - idx).min(BLOCK_WORDS);
+            let got = read_block_with_retry(probe, addr + (idx * 4) as u32, n, cancel)?;
+            if words[idx..idx + n] != got[..] {
+                return Ok(false);
+            }
+            idx += n;
+        }
+    }
+    Ok(true)
+}
+
+fn verify_image_words(
+    probe: &mut Probe,
+    image: &FlashImage,
+    skipped_sectors: &[Sector],
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(FlashProgress),
+    frac_start: f32,
+    frac_span: f32,
+) -> Result<u32> {
+    let mut verified = 0usize;
+    let mut mismatch_count = 0usize;
+    let mut first_mismatch: Option<(u32, u32, u32)> = None;
+    let mut actual_crc = Crc32::new();
+
+    for seg in &image.segments {
+        let expected = bytes_to_words_le(&seg.data);
+        let mut idx = 0usize;
+        while idx < expected.len() {
+            check_cancel(cancel)?;
+            let addr = seg.addr + (idx * 4) as u32;
+            let skipped_hit = skipped_sectors
+                .iter()
+                .find(|s| addr >= s.start && addr < s.start + s.size);
+            if let Some(sec) = skipped_hit {
+                let words_left = ((sec.start + sec.size - addr) / 4) as usize;
+                let n = (expected.len() - idx).min(words_left);
+                for &ew in &expected[idx..idx + n] {
+                    actual_crc.update(&ew.to_le_bytes());
+                }
+                idx += n;
+                verified += n * 4;
+            } else {
+                let next_skip_start = skipped_sectors
+                    .iter()
+                    .map(|s| s.start)
+                    .filter(|&start| start > addr)
+                    .min()
+                    .unwrap_or(u32::MAX);
+                let max_words_before_skip = if next_skip_start == u32::MAX {
+                    usize::MAX
+                } else {
+                    ((next_skip_start - addr) / 4) as usize
+                };
+                let n = (expected.len() - idx)
+                    .min(BLOCK_WORDS)
+                    .min(max_words_before_skip.max(1));
+                let got = read_block_with_retry(probe, addr, n, cancel)?;
+                for (j, (&ew, &gw)) in expected[idx..idx + n].iter().zip(&got).enumerate() {
+                    actual_crc.update(&gw.to_le_bytes());
+                    if ew != gw {
+                        mismatch_count += 1;
+                        if first_mismatch.is_none() {
+                            first_mismatch = Some((addr + (j * 4) as u32, ew, gw));
+                        }
+                    }
+                }
+                idx += n;
+                verified += n * 4;
+            }
+            let frac = frac_start + frac_span * (verified as f32 / image.total_bytes.max(1) as f32);
+            on_progress(FlashProgress {
+                phase: FlashPhase::Verify,
+                fraction: frac,
+                message: trf!(
+                    "Verifying {} / {} bytes...",
+                    "正在校验 {} / {} 字节……",
+                    verified,
+                    image.total_bytes
+                ),
+            });
+        }
+    }
+
+    let got_crc = actual_crc.finish();
+    if let Some((bad_addr, ew, gw)) = first_mismatch {
+        return Err(Error::Target(trf!(
+            "Verification FAILED: {mismatch_count} word(s) mismatched (first at 0x{bad_addr:08X}: expected 0x{ew:08X}, got 0x{gw:08X}; CRC32 expected 0x{:08X}, got 0x{got_crc:08X})",
+            "校验失败：共 {mismatch_count} 个字不一致（首个在 0x{bad_addr:08X}：期望 0x{ew:08X}，读回 0x{gw:08X}；CRC32 期望 0x{:08X}，读回 0x{got_crc:08X}）",
+            image.crc32
+        )));
+    }
+    if got_crc != image.crc32 {
+        return Err(Error::Target(trf!(
+            "Verification FAILED: CRC32 mismatch (expected 0x{:08X}, got 0x{got_crc:08X})",
+            "校验失败：CRC32 不一致（期望 0x{:08X}，读回 0x{got_crc:08X}）",
+            image.crc32
+        )));
+    }
+    Ok(got_crc)
+}
+
 /// 标准 IEEE 802.3 CRC-32。
 #[derive(Debug, Clone)]
 pub struct Crc32 {
@@ -498,7 +730,61 @@ pub fn crc32(bytes: &[u8]) -> u32 {
     c.finish()
 }
 
-/// 执行完整的 STM32F4 烧录流程：**识别 -> 擦除 -> 写入 -> 回读校验（含 CRC-32）-> 可选复位运行**。
+/// 仅回读校验 STM32F4 Flash 与镜像是否一致（不解锁、不擦除、不写入）。
+/// 若调用前内核处于运行状态，校验结束后自动恢复运行。
+pub fn verify_stm32f4(
+    probe: &mut Probe,
+    image: &FlashImage,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(FlashProgress),
+) -> Result<FlashReport> {
+    let started = Instant::now();
+    on_progress(FlashProgress {
+        phase: FlashPhase::Identify,
+        fraction: 0.0,
+        message: tr(
+            "Identifying MCU for read-only verify...",
+            "正在识别芯片以执行仅校验……",
+        )
+        .into(),
+    });
+    let was_halted = cortex::status(probe).is_ok_and(|s| s.state == cortex::CoreState::Halted);
+    if !was_halted {
+        cortex::halt(probe)?;
+    }
+    let res = (|| -> Result<(ChipInfo, u32)> {
+        let chip = prepare_and_validate(probe, image)?;
+        let orig_acr = cortex::read_u32(probe, FLASH_ACR)?;
+        let acr_off = orig_acr & !(ACR_ICEN | ACR_DCEN);
+        cortex::write_u32(probe, FLASH_ACR, acr_off)?;
+        let body = (|| -> Result<u32> {
+            reset_flash_caches(probe, acr_off)?;
+            verify_image_words(probe, image, &[], cancel, &mut on_progress, 0.05, 0.94)
+        })();
+        let _ = reset_flash_caches(probe, acr_off);
+        let _ = cortex::write_u32(probe, FLASH_ACR, orig_acr);
+        let crc = body?;
+        Ok((chip, crc))
+    })();
+    if !was_halted {
+        let _ = cortex::resume(probe);
+    }
+    let (chip, crc32_actual) = res?;
+    Ok(FlashReport {
+        chip: chip.name.into(),
+        flash_kb: chip.flash_kb,
+        sectors_erased: 0,
+        sectors_skipped: 0,
+        bytes_written: 0,
+        crc32_expected: image.crc32,
+        crc32_actual,
+        elapsed: started.elapsed(),
+        reset_done: false,
+        verify_only: true,
+    })
+}
+
+/// 执行完整的 STM32F4 烧录流程：**识别 -> （可选智能扇区比对跳过）-> 擦除 -> 写入 -> 回读校验（含 CRC-32）-> 可选复位运行**。
 ///
 /// 校验失败时**不会**执行复位，并在错误消息中给出首个不一致地址、期望值、读回值与 CRC-32。
 pub fn flash_stm32f4(
@@ -519,34 +805,9 @@ pub fn flash_stm32f4(
         .into(),
     });
     cortex::halt(probe)?;
-    let (chip, optcr) = identify_stm32f4(probe)?;
+    let chip = prepare_and_validate(probe, image)?;
 
-    // 检查 RDP 读保护（0xAA = Level 0 未保护）
-    let rdp = (optcr >> 8) & 0xFF;
-    if rdp != 0xAA {
-        return Err(Error::Target(trf!(
-            "Flash read protection (RDP=0x{rdp:02X}) is enabled; disable it before flashing",
-            "芯片已开启读保护（RDP=0x{rdp:02X}），请先解除保护再烧录"
-        )));
-    }
-
-    // 检查所有段都在片内 Flash 范围内
-    let flash_end = FLASH_BASE_ADDR + chip.flash_kb * 1024;
-    for seg in &image.segments {
-        let seg_end = seg.addr.checked_add(seg.data.len() as u32).ok_or_else(|| {
-            Error::usage(tr("Segment overflows 32-bit address space", "段地址溢出"))
-        })?;
-        if seg.addr < FLASH_BASE_ADDR || seg_end > flash_end {
-            return Err(Error::usage(trf!(
-                "Segment 0x{:08X}..0x{seg_end:08X} is outside {} Flash (0x{FLASH_BASE_ADDR:08X}..0x{flash_end:08X})",
-                "段 0x{:08X}..0x{seg_end:08X} 超出 {} 的 Flash 范围（0x{FLASH_BASE_ADDR:08X}..0x{flash_end:08X}）",
-                seg.addr,
-                chip.name
-            )));
-        }
-    }
-
-    // 确定需要擦除的扇区
+    // 确定镜像涉及的扇区
     let touched_sectors: Vec<Sector> = if opts.chip_erase {
         chip.sectors.clone()
     } else {
@@ -554,11 +815,10 @@ pub fn flash_stm32f4(
             .iter()
             .copied()
             .filter(|sec| {
-                let sec_end = sec.start + sec.size;
-                image.segments.iter().any(|seg| {
-                    let seg_end = seg.addr + seg.data.len() as u32;
-                    seg.addr < sec_end && seg_end > sec.start
-                })
+                image
+                    .segments
+                    .iter()
+                    .any(|seg| sector_overlap(*sec, seg).is_some())
             })
             .collect()
     };
@@ -568,163 +828,192 @@ pub fn flash_stm32f4(
     let acr_off = orig_acr & !(ACR_ICEN | ACR_DCEN);
     cortex::write_u32(probe, FLASH_ACR, acr_off)?;
 
-    let body = (|| -> Result<(usize, u32)> {
-        wait_flash_idle(probe, Duration::from_secs(2), chip.err_mask)?;
-        cortex::write_u32(probe, FLASH_SR, chip.err_mask | SR_EOP)?;
-        unlock_flash(probe)?;
-
-        // 擦除阶段
-        let erase_count = touched_sectors.len();
-        if opts.chip_erase {
-            check_cancel(cancel)?;
-            on_progress(FlashProgress {
-                phase: FlashPhase::Erase,
-                fraction: 0.05,
-                message: trf!("Mass-erasing {}...", "正在全片擦除 {}……", chip.name),
-            });
-            let mer = if chip.dual_bank {
-                CR_MER | CR_MER1
-            } else {
-                CR_MER
-            };
-            cortex::write_u32(probe, FLASH_CR, CR_PSIZE_X32 | mer)?;
-            cortex::write_u32(probe, FLASH_CR, CR_PSIZE_X32 | mer | CR_STRT)?;
-            wait_flash_idle(probe, Duration::from_secs(40), chip.err_mask)?;
-            cortex::write_u32(probe, FLASH_CR, 0)?;
-        } else {
-            for (i, sec) in touched_sectors.iter().enumerate() {
+    let body = (|| -> Result<(usize, usize, usize, u32)> {
+        reset_flash_caches(probe, acr_off)?;
+        // 智能跳过未变化扇区：先按块比对，遇到首个不一致字立即退出该扇区检查
+        let mut sectors_to_erase: Vec<Sector> = Vec::new();
+        let mut skipped_sectors: Vec<Sector> = Vec::new();
+        if !opts.chip_erase && opts.smart_skip {
+            let total_touched = touched_sectors.len().max(1);
+            for (i, &sec) in touched_sectors.iter().enumerate() {
                 check_cancel(cancel)?;
-                let frac = 0.05 + 0.25 * (i as f32 / erase_count.max(1) as f32);
                 on_progress(FlashProgress {
                     phase: FlashPhase::Erase,
-                    fraction: frac,
+                    fraction: 0.02 + 0.06 * (i as f32 / total_touched as f32),
                     message: trf!(
-                        "Erasing sector {} ({}/{}) at 0x{:08X} ({} KiB)...",
-                        "正在擦除扇区 {}（{}/{}），0x{:08X}（{} KiB）……",
+                        "Checking sector {} ({}/{})...",
+                        "正在比对扇区 {}（{}/{}）……",
                         sec.snb,
                         i + 1,
-                        erase_count,
-                        sec.start,
-                        sec.size / 1024
+                        touched_sectors.len()
                     ),
                 });
-                let cr = CR_PSIZE_X32 | CR_SER | (sec.snb << CR_SNB_SHIFT);
-                cortex::write_u32(probe, FLASH_CR, cr)?;
-                cortex::write_u32(probe, FLASH_CR, cr | CR_STRT)?;
-                wait_flash_idle(probe, Duration::from_secs(12), chip.err_mask)?;
-            }
-            cortex::write_u32(probe, FLASH_CR, 0)?;
-        }
-
-        // 写入阶段：提高 WAIT 重试容限，直接经 DAP_TransferBlock 连续写入
-        probe.transfer_configure(0, FLASH_WAIT_RETRY, 0)?;
-        let prog_res = (|| -> Result<()> {
-            cortex::write_u32(probe, FLASH_CR, CR_PSIZE_X32 | CR_PG)?;
-            let mut written = 0usize;
-            let mut chunks_since_check = 0usize;
-            for seg in &image.segments {
-                let words = bytes_to_words_le(&seg.data);
-                let mut idx = 0usize;
-                while idx < words.len() {
-                    check_cancel(cancel)?;
-                    let addr = seg.addr + (idx * 4) as u32;
-                    let n = (words.len() - idx).min(BLOCK_WORDS);
-                    probe.write_block_words(addr, &words[idx..idx + n], BLOCK_WORDS)?;
-                    idx += n;
-                    written += n * 4;
-                    chunks_since_check += 1;
-                    if chunks_since_check >= 8 {
-                        wait_flash_idle(probe, Duration::from_secs(2), chip.err_mask)?;
-                        chunks_since_check = 0;
-                    }
-                    let frac = 0.30 + 0.40 * (written as f32 / image.total_bytes.max(1) as f32);
-                    on_progress(FlashProgress {
-                        phase: FlashPhase::Program,
-                        fraction: frac,
-                        message: trf!(
-                            "Programming {} / {} bytes...",
-                            "正在写入 {} / {} 字节……",
-                            written,
-                            image.total_bytes
-                        ),
-                    });
+                if sector_matches_flash(probe, sec, image, cancel)? {
+                    skipped_sectors.push(sec);
+                } else {
+                    sectors_to_erase.push(sec);
                 }
             }
-            wait_flash_idle(probe, Duration::from_secs(2), chip.err_mask)?;
-            Ok(())
-        })();
-        if prog_res.is_err() {
-            // 先清 DP 粘滞错误，再清 FLASH_CR.PG 并恢复重试阈值与锁位
-            let _ = probe.clear_errors();
+        } else {
+            sectors_to_erase = touched_sectors.clone();
         }
-        let _ = cortex::write_u32(probe, FLASH_CR, 0);
-        let _ = probe.transfer_configure(0, DEFAULT_WAIT_RETRY, 0);
-        lock_flash_best_effort(probe);
-        prog_res?;
 
-        // 清空 ART 缓存后再回读校验
-        reset_flash_caches(probe, acr_off)?;
+        let erase_count = sectors_to_erase.len();
+        let skip_count = skipped_sectors.len();
+        let mut bytes_written = 0usize;
 
-        // 校验阶段：逐字回读并计算 CRC-32
-        let mut verified = 0usize;
-        let mut mismatch_count = 0usize;
-        let mut first_mismatch: Option<(u32, u32, u32)> = None;
-        let mut actual_crc = Crc32::new();
-        for seg in &image.segments {
-            let expected = bytes_to_words_le(&seg.data);
-            let mut idx = 0usize;
-            while idx < expected.len() {
+        if opts.chip_erase || erase_count > 0 {
+            wait_flash_idle(probe, Duration::from_secs(2), chip.err_mask)?;
+            cortex::write_u32(probe, FLASH_SR, chip.err_mask | SR_EOP)?;
+            unlock_flash(probe)?;
+
+            // 擦除阶段
+            if opts.chip_erase {
                 check_cancel(cancel)?;
-                let addr = seg.addr + (idx * 4) as u32;
-                let n = (expected.len() - idx).min(BLOCK_WORDS);
-                let got = probe.read_block_words(addr, n, BLOCK_WORDS)?;
-                for (j, (&ew, &gw)) in expected[idx..idx + n].iter().zip(&got).enumerate() {
-                    actual_crc.update(&gw.to_le_bytes());
-                    if ew != gw {
-                        mismatch_count += 1;
-                        if first_mismatch.is_none() {
-                            first_mismatch = Some((addr + (j * 4) as u32, ew, gw));
+                on_progress(FlashProgress {
+                    phase: FlashPhase::Erase,
+                    fraction: 0.08,
+                    message: trf!("Mass-erasing {}...", "正在全片擦除 {}……", chip.name),
+                });
+                let mer = if chip.dual_bank {
+                    CR_MER | CR_MER1
+                } else {
+                    CR_MER
+                };
+                cortex::write_u32(probe, FLASH_CR, CR_PSIZE_X32 | mer)?;
+                cortex::write_u32(probe, FLASH_CR, CR_PSIZE_X32 | mer | CR_STRT)?;
+                wait_flash_idle(probe, Duration::from_secs(40), chip.err_mask)?;
+                cortex::write_u32(probe, FLASH_CR, 0)?;
+            } else {
+                for (i, sec) in sectors_to_erase.iter().enumerate() {
+                    check_cancel(cancel)?;
+                    let frac = 0.08 + 0.22 * (i as f32 / erase_count.max(1) as f32);
+                    on_progress(FlashProgress {
+                        phase: FlashPhase::Erase,
+                        fraction: frac,
+                        message: trf!(
+                            "Erasing sector {} ({}/{}) at 0x{:08X} ({} KiB)...",
+                            "正在擦除扇区 {}（{}/{}），0x{:08X}（{} KiB）……",
+                            sec.snb,
+                            i + 1,
+                            erase_count,
+                            sec.start,
+                            sec.size / 1024
+                        ),
+                    });
+                    let cr = CR_PSIZE_X32 | CR_SER | (sec.snb << CR_SNB_SHIFT);
+                    cortex::write_u32(probe, FLASH_CR, cr)?;
+                    cortex::write_u32(probe, FLASH_CR, cr | CR_STRT)?;
+                    wait_flash_idle(probe, Duration::from_secs(12), chip.err_mask)?;
+                }
+                cortex::write_u32(probe, FLASH_CR, 0)?;
+            }
+
+            // 计算本次需要写入的总字节数（用于进度条）
+            let total_to_write: usize = if opts.chip_erase {
+                image.total_bytes
+            } else {
+                sectors_to_erase
+                    .iter()
+                    .flat_map(|sec| {
+                        image
+                            .segments
+                            .iter()
+                            .filter_map(move |seg| sector_overlap(*sec, seg))
+                    })
+                    .map(|(_, ws, we)| (we - ws) * 4)
+                    .sum()
+            };
+
+            // 写入阶段：提高 WAIT 重试容限，直接经 DAP_TransferBlock 连续写入并带单块重试
+            probe.transfer_configure(0, FLASH_WAIT_RETRY, 0)?;
+            let prog_res = (|| -> Result<()> {
+                cortex::write_u32(probe, FLASH_CR, CR_PSIZE_X32 | CR_PG)?;
+                let mut chunks_since_check = 0usize;
+                let mut write_range = |addr_base: u32, words: &[u32]| -> Result<()> {
+                    let mut idx = 0usize;
+                    while idx < words.len() {
+                        check_cancel(cancel)?;
+                        let addr = addr_base + (idx * 4) as u32;
+                        let n = (words.len() - idx).min(BLOCK_WORDS);
+                        write_block_with_retry(
+                            probe,
+                            addr,
+                            &words[idx..idx + n],
+                            chip.err_mask,
+                            cancel,
+                        )?;
+                        idx += n;
+                        bytes_written += n * 4;
+                        chunks_since_check += 1;
+                        if chunks_since_check >= 8 {
+                            wait_flash_idle(probe, Duration::from_secs(2), chip.err_mask)?;
+                            chunks_since_check = 0;
+                        }
+                        let frac =
+                            0.30 + 0.40 * (bytes_written as f32 / total_to_write.max(1) as f32);
+                        on_progress(FlashProgress {
+                            phase: FlashPhase::Program,
+                            fraction: frac,
+                            message: trf!(
+                                "Programming {} / {} bytes...",
+                                "正在写入 {} / {} 字节……",
+                                bytes_written,
+                                total_to_write
+                            ),
+                        });
+                    }
+                    Ok(())
+                };
+                if opts.chip_erase {
+                    for seg in &image.segments {
+                        let words = bytes_to_words_le(&seg.data);
+                        write_range(seg.addr, &words)?;
+                    }
+                } else {
+                    for &sec in &sectors_to_erase {
+                        for seg in &image.segments {
+                            if let Some((addr, ws, we)) = sector_overlap(sec, seg) {
+                                let words = bytes_to_words_le(&seg.data[ws * 4..we * 4]);
+                                write_range(addr, &words)?;
+                            }
                         }
                     }
                 }
-                idx += n;
-                verified += n * 4;
-                let frac = 0.70 + 0.28 * (verified as f32 / image.total_bytes.max(1) as f32);
-                on_progress(FlashProgress {
-                    phase: FlashPhase::Verify,
-                    fraction: frac,
-                    message: trf!(
-                        "Verifying {} / {} bytes...",
-                        "正在校验 {} / {} 字节……",
-                        verified,
-                        image.total_bytes
-                    ),
-                });
+                wait_flash_idle(probe, Duration::from_secs(2), chip.err_mask)?;
+                Ok(())
+            })();
+            if prog_res.is_err() {
+                // 先清 DP 粘滞错误，再清 FLASH_CR.PG 并恢复重试阈值与锁位
+                let _ = probe.clear_errors();
             }
+            let _ = cortex::write_u32(probe, FLASH_CR, 0);
+            let _ = probe.transfer_configure(0, DEFAULT_WAIT_RETRY, 0);
+            lock_flash_best_effort(probe);
+            prog_res?;
+
+            // 清空 ART 缓存后再回读校验
+            reset_flash_caches(probe, acr_off)?;
         }
-        let got_crc = actual_crc.finish();
-        if let Some((bad_addr, ew, gw)) = first_mismatch {
-            return Err(Error::Target(trf!(
-                "Verification FAILED: {mismatch_count} word(s) mismatched (first at 0x{bad_addr:08X}: expected 0x{ew:08X}, got 0x{gw:08X}; CRC32 expected 0x{:08X}, got 0x{got_crc:08X})",
-                "校验失败：共 {mismatch_count} 个字不一致（首个在 0x{bad_addr:08X}：期望 0x{ew:08X}，读回 0x{gw:08X}；CRC32 期望 0x{:08X}，读回 0x{got_crc:08X}）",
-                image.crc32
-            )));
-        }
-        if got_crc != image.crc32 {
-            return Err(Error::Target(trf!(
-                "Verification FAILED: CRC32 mismatch (expected 0x{:08X}, got 0x{got_crc:08X})",
-                "校验失败：CRC32 不一致（期望 0x{:08X}，读回 0x{got_crc:08X}）",
-                image.crc32
-            )));
-        }
-        Ok((erase_count, got_crc))
+
+        // 校验阶段：对变更扇区逐字回读，对已确认一致的跳过扇区直接累计 CRC-32
+        let got_crc = verify_image_words(
+            probe,
+            image,
+            &skipped_sectors,
+            cancel,
+            &mut on_progress,
+            0.70,
+            0.28,
+        )?;
+        Ok((erase_count, skip_count, bytes_written, got_crc))
     })();
 
     // 确保无论成败都锁回 Flash 并恢复缓存配置
     lock_flash_best_effort(probe);
     let _ = reset_flash_caches(probe, acr_off);
     let _ = cortex::write_u32(probe, FLASH_ACR, orig_acr);
-    let (sectors_erased, crc32_actual) = body?;
+    let (sectors_erased, sectors_skipped, bytes_written, crc32_actual) = body?;
 
     let mut reset_done = false;
     if opts.reset_after {
@@ -741,11 +1030,13 @@ pub fn flash_stm32f4(
         chip: chip.name.into(),
         flash_kb: chip.flash_kb,
         sectors_erased,
-        bytes_written: image.total_bytes,
+        sectors_skipped,
+        bytes_written,
         crc32_expected: image.crc32,
         crc32_actual,
         elapsed: started.elapsed(),
         reset_done,
+        verify_only: false,
     })
 }
 
@@ -770,6 +1061,12 @@ mod tests {
         saw_1k_wrap: bool,
         demcr: u32,
         dhcsr: u32,
+        erase_ops: usize,
+        keyr_writes: usize,
+        cr_writes: usize,
+        fail_write_after: Option<usize>,
+        double_prog_bad: bool,
+        events: Vec<&'static str>,
     }
 
     impl FakeF4 {
@@ -789,6 +1086,12 @@ mod tests {
                 saw_1k_wrap: false,
                 demcr: 0,
                 dhcsr: 0x0001_0000,
+                erase_ops: 0,
+                keyr_writes: 0,
+                cr_writes: 0,
+                fail_write_after: None,
+                double_prog_bad: false,
+                events: Vec::new(),
             }
         }
 
@@ -829,6 +1132,7 @@ mod tests {
             match addr {
                 FLASH_ACR => self.acr = val & !(ACR_ICRST | ACR_DCRST),
                 FLASH_KEYR => {
+                    self.keyr_writes += 1;
                     if self.key_step == 0 && val == FLASH_KEY1 {
                         self.key_step = 1;
                     } else if self.key_step == 1 && val == FLASH_KEY2 {
@@ -840,6 +1144,10 @@ mod tests {
                 }
                 FLASH_SR => self.sr &= !val,
                 FLASH_CR => {
+                    self.cr_writes += 1;
+                    if val == 0 {
+                        self.events.push("cr_zero");
+                    }
                     if val & CR_LOCK != 0 {
                         self.cr = CR_LOCK;
                         return;
@@ -847,11 +1155,16 @@ mod tests {
                     self.cr = val & !CR_STRT;
                     if val & CR_STRT != 0 {
                         if val & CR_MER != 0 {
+                            self.erase_ops += 1;
                             self.flash.fill(0xFF);
                             self.sr |= SR_EOP;
                         } else if val & CR_SER != 0 {
+                            self.erase_ops += 1;
                             let snb = (val >> CR_SNB_SHIFT) & 0x1F;
-                            let sectors = build_f4_sectors(self.flash_kb, self.flash_kb > 1024);
+                            let dual = (self.idcode & 0x0FFF) == 0x419
+                                && (self.flash_kb > 1024
+                                    || (self.flash_kb == 1024 && (self.optcr & OPTCR_DB1M) != 0));
+                            let sectors = build_f4_sectors(self.flash_kb, dual);
                             if let Some(sec) = sectors.into_iter().find(|s| s.snb == snb) {
                                 let off = (sec.start - FLASH_BASE_ADDR) as usize;
                                 self.flash[off..off + sec.size as usize].fill(0xFF);
@@ -886,7 +1199,10 @@ mod tests {
                         self.flash[off + 2],
                         self.flash[off + 3],
                     ]);
-                    // 真实 Flash 只能把 1 写成 0
+                    // 真实 Flash 只能把 1 写成 0；若重复写非 0xFFFF_FFFF 字且值变化则记为异常
+                    if old != 0xFFFF_FFFF {
+                        self.double_prog_bad = true;
+                    }
                     let next = old & val;
                     self.flash[off..off + 4].copy_from_slice(&next.to_le_bytes());
                 }
@@ -910,7 +1226,12 @@ mod tests {
             let mut m = self.mcu.lock().unwrap();
             let resp = match data[0] {
                 0x00 if data[1] == 0xFF => vec![0x00, 2, 0x00, 0x04], // 1024 B packet
-                0x04 | 0x08 => vec![data[0], 0x00],
+                0x04 | 0x08 => {
+                    if data[0] == 0x08 {
+                        m.events.push("clear_errors");
+                    }
+                    vec![data[0], 0x00]
+                }
                 0x05 => {
                     let req = data[3];
                     match req {
@@ -937,7 +1258,9 @@ mod tests {
                         m.saw_1k_wrap = true;
                     }
                     if req == 0x0D {
-                        for i in 0..count {
+                        let fail_at = m.fail_write_after.take();
+                        let limit = fail_at.map_or(count, |k| k.min(count));
+                        for i in 0..limit {
                             let o = 5 + i * 4;
                             let w = u32::from_le_bytes([
                                 data[o],
@@ -949,7 +1272,13 @@ mod tests {
                             m.write_word(a, w);
                             m.tar = a + 4;
                         }
-                        vec![0x06, data[2], data[3], 1]
+                        if fail_at.is_some() {
+                            m.events.push("block_write_fail");
+                            vec![0x06, limit as u8, 0, 0x02] // WAIT/FAULT style error
+                        } else {
+                            m.events.push("block_write_ok");
+                            vec![0x06, data[2], data[3], 1]
+                        }
                     } else {
                         let mut r = vec![0x06, data[2], data[3], 1];
                         for _ in 0..count {
@@ -1096,5 +1425,119 @@ mod tests {
         assert_eq!((s2[11].snb, s2[11].start), (11, 0x080E_0000));
         assert_eq!((s2[12].snb, s2[12].start), (16, 0x0810_0000));
         assert_eq!((s2[23].snb, s2[23].start), (27, 0x081E_0000));
+    }
+
+    #[test]
+    fn smart_skip_avoids_erasing_unchanged_sector() {
+        let mcu = Arc::new(Mutex::new(FakeF4::new(1024)));
+        let mut probe = make_probe(mcu.clone());
+        let cancel = AtomicBool::new(false);
+        let seg0 = vec![0x11u8; 512];
+        let seg1 = vec![0x22u8; 512];
+        let img = FlashImage::from_segments(vec![(0x0800_0000, seg0.clone()), (0x0800_4000, seg1)])
+            .unwrap();
+
+        let r1 = flash_stm32f4(&mut probe, &img, FlashOptions::default(), &cancel, |_| {}).unwrap();
+        assert_eq!(r1.sectors_erased, 2);
+        assert_eq!(r1.sectors_skipped, 0);
+        assert_eq!(r1.bytes_written, 1024);
+
+        // Identical image: 0 erases, 0 writes, 2 skipped, no KEYR unlock
+        let keyr_before = mcu.lock().unwrap().keyr_writes;
+        let r2 = flash_stm32f4(&mut probe, &img, FlashOptions::default(), &cancel, |_| {}).unwrap();
+        assert_eq!(r2.sectors_erased, 0);
+        assert_eq!(r2.sectors_skipped, 2);
+        assert_eq!(r2.bytes_written, 0);
+        assert_eq!(r2.crc32_actual, img.crc32);
+        assert_eq!(mcu.lock().unwrap().keyr_writes, keyr_before);
+
+        // Change only sector 1: only 1 sector erased and rewritten
+        let mut seg1_mod = vec![0x22u8; 512];
+        seg1_mod[16] = 0x99;
+        let img2 =
+            FlashImage::from_segments(vec![(0x0800_0000, seg0), (0x0800_4000, seg1_mod)]).unwrap();
+        let r3 =
+            flash_stm32f4(&mut probe, &img2, FlashOptions::default(), &cancel, |_| {}).unwrap();
+        assert_eq!(r3.sectors_erased, 1);
+        assert_eq!(r3.sectors_skipped, 1);
+        assert_eq!(r3.bytes_written, 512);
+        assert_eq!(r3.crc32_actual, img2.crc32);
+    }
+
+    #[test]
+    fn verify_only_passes_and_detects_mismatch() {
+        let mcu = Arc::new(Mutex::new(FakeF4::new(1024)));
+        let mut probe = make_probe(mcu.clone());
+        let cancel = AtomicBool::new(false);
+        let img = FlashImage::from_segments(vec![(0x0800_0000, vec![0x5Au8; 512])]).unwrap();
+        flash_stm32f4(&mut probe, &img, FlashOptions::default(), &cancel, |_| {}).unwrap();
+
+        {
+            let mut m = mcu.lock().unwrap();
+            m.erase_ops = 0;
+            m.keyr_writes = 0;
+            m.cr_writes = 0;
+            m.dhcsr = 0x0001_0000; // Running before verify
+        }
+        let vr = verify_stm32f4(&mut probe, &img, &cancel, |_| {}).unwrap();
+        assert!(vr.verify_only);
+        assert_eq!(vr.sectors_erased, 0);
+        assert_eq!(vr.bytes_written, 0);
+        assert_eq!(vr.crc32_actual, img.crc32);
+        {
+            let m = mcu.lock().unwrap();
+            assert_eq!(m.erase_ops, 0);
+            assert_eq!(m.keyr_writes, 0);
+            assert_eq!(m.cr_writes, 0);
+            assert_eq!(m.dhcsr & (1 << 17), 0, "should resume running target");
+        }
+
+        // Mismatch reported without modifying Flash
+        mcu.lock().unwrap().flash[12] ^= 0x04;
+        let err = verify_stm32f4(&mut probe, &img, &cancel, |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("0x0800000C"), "{err}");
+        assert_eq!(mcu.lock().unwrap().erase_ops, 0);
+    }
+
+    #[test]
+    fn retries_transient_block_write_error_and_clears_sticky_dp() {
+        let mcu = Arc::new(Mutex::new(FakeF4::new(1024)));
+        mcu.lock().unwrap().fail_write_after = Some(3);
+        let mut probe = make_probe(mcu.clone());
+        let cancel = AtomicBool::new(false);
+        let payload: Vec<u8> = (0..128).map(|i| (i * 13) as u8).collect();
+        let img = FlashImage::from_segments(vec![(0x0800_0000, payload)]).unwrap();
+        let report =
+            flash_stm32f4(&mut probe, &img, FlashOptions::default(), &cancel, |_| {}).unwrap();
+        assert_eq!(report.crc32_actual, img.crc32);
+        let m = mcu.lock().unwrap();
+        assert!(
+            !m.double_prog_bad,
+            "must not re-program already written words"
+        );
+        let fail_pos = m
+            .events
+            .iter()
+            .position(|&e| e == "block_write_fail")
+            .unwrap();
+        let clr_pos = m.events[fail_pos + 1..]
+            .iter()
+            .position(|&e| e == "clear_errors")
+            .unwrap()
+            + fail_pos
+            + 1;
+        let ok_pos = m.events[clr_pos + 1..]
+            .iter()
+            .position(|&e| e == "block_write_ok")
+            .unwrap()
+            + clr_pos
+            + 1;
+        assert!(
+            fail_pos < clr_pos && clr_pos < ok_pos,
+            "events={:?}",
+            m.events
+        );
     }
 }

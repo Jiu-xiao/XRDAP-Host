@@ -80,13 +80,15 @@ impl MathOp {
     }
 }
 
-/// 实时调试中基于两条监视曲线计算的衍生曲线（例如两线求差）。
+/// 实时调试中基于监视曲线计算的衍生曲线（两线求差或自定义公式表达式）。
 pub(super) struct DerivedCurve {
     pub(super) id: u64,
     pub(super) name: String,
     pub(super) a_id: u64,
     pub(super) b_id: u64,
     pub(super) op: MathOp,
+    /// 若为 `Some(expr)`，则按 `csv_viewer::analysis::eval_formula` 在实时快照上求值。
+    pub(super) expr: Option<String>,
     pub(super) chart: u8,
     pub(super) show: bool,
     pub(super) channel: usize,

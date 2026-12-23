@@ -3,6 +3,156 @@
 use std::f64::consts::{E, PI};
 
 use super::parser::Dataset;
+use xrdap::lang::tr;
+
+/// 数据分析区间范围：当前绘图窗口，或 A–B 游标区间。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalysisScope {
+    Window,
+    Cursors,
+}
+
+/// 阶跃响应分析指标（供离线 CSV 与实时调试共用）。
+#[derive(Debug, Clone, Copy)]
+pub struct StepResponse {
+    pub count: usize,
+    pub t_start: f64,
+    pub t_end: f64,
+    pub y0: f64,
+    pub y_ss: f64,
+    pub step: f64,
+    pub rise_time: Option<f64>,
+    pub peak_val: f64,
+    pub peak_t: f64,
+    pub overshoot_pct: f64,
+    pub settle_pct: f64,
+    pub settle_time: Option<f64>,
+    pub target: Option<f64>,
+    pub steady_err: Option<f64>,
+}
+
+impl StepResponse {
+    pub fn peak_time_rel(&self) -> f64 {
+        (self.peak_t - self.t_start).max(0.0)
+    }
+}
+
+/// 在 `(xs, ys)` 区间内计算阶跃响应指标。支持正向与负向阶跃；
+/// `settle_pct` 为调节误差带比例（如 `0.02` 表示 `±2%`）。
+pub fn compute_step_response(
+    xs: &[f64],
+    ys: &[f64],
+    target_opt: Option<f64>,
+    settle_pct: f64,
+) -> Result<StepResponse, String> {
+    let pairs: Vec<(f64, f64)> = xs
+        .iter()
+        .zip(ys.iter())
+        .filter(|(&x, &y)| x.is_finite() && y.is_finite())
+        .map(|(&x, &y)| (x, y))
+        .collect();
+    if pairs.len() < 10 {
+        return Err(tr(
+            "Need at least 10 valid points in range for step response",
+            "当前区间有效点少于 10 个，无法计算阶跃响应",
+        )
+        .into());
+    }
+    let t_start = pairs[0].0;
+    let t_end = pairs[pairs.len() - 1].0;
+    if t_end <= t_start || !t_start.is_finite() || !t_end.is_finite() {
+        return Err(tr(
+            "Time span must be positive to compute step response",
+            "当前区间 X 轴跨度必须大于 0",
+        )
+        .into());
+    }
+
+    let n0 = (pairs.len() / 20).clamp(1, 10);
+    let y0 = pairs[..n0].iter().map(|p| p.1).sum::<f64>() / n0 as f64;
+    let nss = (pairs.len() / 10).clamp(2, 20).min(pairs.len());
+    let y_ss = pairs[pairs.len() - nss..].iter().map(|p| p.1).sum::<f64>() / nss as f64;
+    let step = y_ss - y0;
+    if !step.is_finite() || step.abs() < 1e-12 {
+        return Err(tr(
+            "Signal step amplitude is too small (y_ss ≈ y0)",
+            "信号阶跃幅值过小（终值 ≈ 初值），请调整窗口或 A–B 游标",
+        )
+        .into());
+    }
+
+    let progress = |y: f64| (y - y0) / step;
+    let interp_crossing = |level: f64, from: usize| -> Option<(usize, f64)> {
+        if progress(pairs[from].1) >= level {
+            return Some((from, pairs[from].0));
+        }
+        for i in (from + 1)..pairs.len() {
+            let p0 = progress(pairs[i - 1].1);
+            let p1 = progress(pairs[i].1);
+            if p0 < level && p1 >= level {
+                let denom = p1 - p0;
+                let alpha = if denom.abs() > 1e-15 {
+                    ((level - p0) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                return Some((i, pairs[i - 1].0 + alpha * (pairs[i].0 - pairs[i - 1].0)));
+            }
+        }
+        None
+    };
+
+    let cross_10 = interp_crossing(0.1, 0);
+    let cross_90 = cross_10.and_then(|(idx, _)| interp_crossing(0.9, idx));
+    let t_10 = cross_10.map(|(_, t)| t);
+    let t_90 = cross_90.map(|(_, t)| t);
+    let rise_time = match (t_10, t_90) {
+        (Some(a), Some(b)) if b >= a => Some(b - a),
+        _ => None,
+    };
+
+    let mut peak_val = pairs[0].1;
+    let mut peak_t = pairs[0].0;
+    let mut best_p = progress(peak_val);
+    for &(t, y) in &pairs[1..] {
+        let p = progress(y);
+        if p > best_p {
+            best_p = p;
+            peak_val = y;
+            peak_t = t;
+        }
+    }
+    let overshoot_pct = ((best_p - 1.0) * 100.0).max(0.0);
+
+    let pct = settle_pct.clamp(1e-4, 0.5);
+    let band = pct * step.abs();
+    let last_out = pairs.iter().rposition(|&(_, y)| (y - y_ss).abs() > band);
+    let settle_time = match last_out {
+        None => Some(0.0),
+        Some(idx) if idx + 1 >= pairs.len() => None,
+        Some(idx) => Some((pairs[idx + 1].0 - t_start).max(0.0)),
+    };
+
+    let target = target_opt.filter(|v| v.is_finite());
+    let steady_err = target.map(|tgt| tgt - y_ss);
+
+    Ok(StepResponse {
+        count: pairs.len(),
+        t_start,
+        t_end,
+        y0,
+        y_ss,
+        step,
+        rise_time,
+        peak_val,
+        peak_t,
+        overshoot_pct,
+        settle_pct: pct,
+        settle_time,
+        target,
+        steady_err,
+    })
+}
 
 /// 计算窗口统计信息。
 #[derive(Debug, Clone, Copy)]
@@ -926,5 +1076,46 @@ mod tests {
         let diff = eval_formula("motor_0.spd - motor_1.spd", &ds).unwrap();
         assert_eq!(diff, vec![6.0, 5.0]);
         assert_eq!(nice_ticks(1.0, 1.0 + 1e-320, 5), vec![1.0]);
+    }
+
+    #[test]
+    fn step_response_positive_negative_overdamped_and_flat() {
+        // Positive underdamped step: 0 -> 10 with peak 12
+        let xs: Vec<f64> = (0..100).map(|i| i as f64 * 0.01).collect();
+        let ys: Vec<f64> = xs
+            .iter()
+            .map(|&t| {
+                if t < 0.1 {
+                    0.0
+                } else {
+                    let s = t - 0.1;
+                    10.0 * (1.0 - (-8.0 * s).exp() * ((14.0 * s).cos() + 0.5 * (14.0 * s).sin()))
+                }
+            })
+            .collect();
+        let r = compute_step_response(&xs, &ys, Some(10.5), 0.02).unwrap();
+        assert!((r.y0 - 0.0).abs() < 1e-6);
+        assert!((r.y_ss - 10.0).abs() < 0.05);
+        assert!(r.rise_time.unwrap() > 0.0);
+        assert!(r.overshoot_pct > 5.0, "overshoot={}", r.overshoot_pct);
+        assert!(r.settle_time.is_some());
+        assert!((r.steady_err.unwrap() - 0.5).abs() < 0.05);
+
+        // Negative step: 100 -> 20
+        let ys_neg: Vec<f64> = ys.iter().map(|&v| 100.0 - 8.0 * v).collect();
+        let rn = compute_step_response(&xs, &ys_neg, None, 0.05).unwrap();
+        assert!(rn.step < -70.0);
+        assert!(rn.overshoot_pct > 5.0);
+        assert!(rn.rise_time.unwrap() > 0.0);
+        assert!(rn.steady_err.is_none());
+
+        // Overdamped step: 0 -> 1, 0% overshoot
+        let ys_od: Vec<f64> = xs.iter().map(|&t| 1.0 - (-10.0 * t).exp()).collect();
+        let ro = compute_step_response(&xs, &ys_od, None, 0.02).unwrap();
+        assert!(ro.overshoot_pct < 0.5, "od overshoot={}", ro.overshoot_pct);
+
+        // Flat signal rejected
+        let ys_flat = vec![5.0; 100];
+        assert!(compute_step_response(&xs, &ys_flat, None, 0.02).is_err());
     }
 }

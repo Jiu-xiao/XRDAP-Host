@@ -20,6 +20,7 @@ use xrdap::watch::{HostFrame, Stats};
 use xrdap::ItemResult;
 use xrdap::WifiStatus;
 
+use super::csv_viewer::analysis::AnalysisScope;
 use super::csv_viewer::{is_csv_file, CsvViewer};
 use super::model::{Csv, DerivedCurve, Found, MathOp, ShareState, VarRow, VarTree, Watch};
 use super::panels::{ElfLoaded, LiveAnalysisTab, SavedWatch};
@@ -83,6 +84,7 @@ pub struct App {
     pub(super) flash_path: String,
     pub(super) flash_bin_base: String,
     pub(super) flash_chip_erase: bool,
+    pub(super) flash_smart_skip: bool,
     pub(super) flash_reset_after: bool,
     pub(super) flash_busy: bool,
     pub(super) flash_progress: Option<FlashProgress>,
@@ -132,14 +134,23 @@ pub struct App {
     /// 是否打开实时数据分析面板
     pub(super) analysis_open: bool,
     pub(super) analysis_tab: LiveAnalysisTab,
-    /// 两线求差等衍生曲线
+    pub(super) live_analysis_scope: AnalysisScope,
+    /// 两线求差与公式衍生曲线
     pub(super) derived: Vec<DerivedCurve>,
     pub(super) diff_a_id: Option<u64>,
     pub(super) diff_b_id: Option<u64>,
     pub(super) diff_op: MathOp,
     pub(super) diff_chart: u8,
+    pub(super) live_formula_name: String,
+    pub(super) live_formula_expr: String,
+    pub(super) live_formula_chart: u8,
+    pub(super) live_formula_error: Option<String>,
     pub(super) live_fft_id: Option<u64>,
     pub(super) live_fft_db: bool,
+    pub(super) live_step_id: Option<u64>,
+    pub(super) live_step_ref_id: Option<u64>,
+    pub(super) live_step_target_text: String,
+    pub(super) live_step_settle_pct: f64,
     /// 亮暗主题的选择
     pub(super) theme: Choice,
     /// 当前主视图：实时调试或离线 CSV 分析
@@ -220,6 +231,7 @@ impl App {
             flash_path: String::new(),
             flash_bin_base: "0x08000000".into(),
             flash_chip_erase: false,
+            flash_smart_skip: true,
             flash_reset_after: true,
             flash_busy: false,
             flash_progress: None,
@@ -265,13 +277,22 @@ impl App {
             log: VecDeque::new(),
             analysis_open: false,
             analysis_tab: LiveAnalysisTab::Stats,
+            live_analysis_scope: AnalysisScope::Window,
             derived: Vec::new(),
             diff_a_id: None,
             diff_b_id: None,
             diff_op: MathOp::Sub,
             diff_chart: 1,
+            live_formula_name: String::new(),
+            live_formula_expr: String::new(),
+            live_formula_chart: 1,
+            live_formula_error: None,
             live_fft_id: None,
             live_fft_db: false,
+            live_step_id: None,
+            live_step_ref_id: None,
+            live_step_target_text: String::new(),
+            live_step_settle_pct: 0.02,
             theme: Choice::from_key(&get("xrdap.theme").unwrap_or_default()),
             mode: AppMode::Live,
             csv_viewer: CsvViewer::new(),
@@ -547,22 +568,38 @@ impl App {
                 self.flash_busy = false;
                 self.flash_progress = None;
                 match &res {
-                    Ok(r) => self.log(trf!(
-                        "Flash & verify PASS: {} ({} KiB), {} bytes, {} sectors, CRC32 0x{:08X}, {:.2}s{}",
-                        "烧录与校验通过：{}（{} KiB），{} 字节，擦除 {} 扇区，CRC32 0x{:08X}，耗时 {:.2}s{}",
+                    Ok(r) if r.verify_only => self.log(trf!(
+                        "Verify-only PASS: {} ({} KiB), CRC32 0x{:08X}, {:.2}s",
+                        "仅校验通过：{}（{} KiB），CRC32 0x{:08X}，耗时 {:.2}s",
                         r.chip,
                         r.flash_kb,
-                        r.bytes_written,
-                        r.sectors_erased,
                         r.crc32_actual,
-                        r.elapsed.as_secs_f32(),
-                        if r.reset_done {
-                            tr(", reset and running", "，已复位运行")
-                        } else {
-                            ""
-                        }
+                        r.elapsed.as_secs_f32()
                     )),
-                    Err(e) => self.log(trf!("Flash failed: {e}", "烧录失败：{e}")),
+                    Ok(r) => {
+                        let skip_note = if r.sectors_skipped > 0 {
+                            trf!(", {} skipped", "，跳过 {} 扇区", r.sectors_skipped)
+                        } else {
+                            String::new()
+                        };
+                        self.log(trf!(
+                            "Flash & verify PASS: {} ({} KiB), {} bytes, {} sectors{}, CRC32 0x{:08X}, {:.2}s{}",
+                            "烧录与校验通过：{}（{} KiB），写入 {} 字节，擦除 {} 扇区{}，CRC32 0x{:08X}，耗时 {:.2}s{}",
+                            r.chip,
+                            r.flash_kb,
+                            r.bytes_written,
+                            r.sectors_erased,
+                            skip_note,
+                            r.crc32_actual,
+                            r.elapsed.as_secs_f32(),
+                            if r.reset_done {
+                                tr(", reset and running", "，已复位运行")
+                            } else {
+                                ""
+                            }
+                        ));
+                    }
+                    Err(e) => self.log(trf!("Flash failed: {e}", "烧录/校验失败：{e}")),
                 }
                 self.flash_result = Some(res);
             }
@@ -687,7 +724,9 @@ impl App {
                 theme::path_label(ui, "XRDAP / HOST");
                 ui.label(RichText::new("XR-DAP").text_style(egui::TextStyle::Heading));
             });
-            ui.add_space(16.0);
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(4.0);
             ui.selectable_value(&mut self.mode, AppMode::Live, tr("Live Debug", "实时调试"));
             ui.selectable_value(&mut self.mode, AppMode::Csv, tr("CSV Analysis", "CSV 分析"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -766,7 +805,7 @@ impl eframe::App for App {
                     .frame(
                         egui::Frame::new()
                             .fill(p.raised)
-                            .inner_margin(egui::Margin::symmetric(12, 8)),
+                            .inner_margin(egui::Margin::symmetric(16, 8)),
                     )
                     .show(ctx, |ui| self.ui_live_analysis(ui));
             }
