@@ -2,6 +2,7 @@
 //! 跑整个命令。帮助文字按 [`xrdap::lang`] 选中文或英文。
 
 mod connect;
+mod flash;
 mod memory;
 mod probe;
 mod radio;
@@ -21,6 +22,7 @@ use xrdap::lang::tr;
 use xrdap::trf;
 
 pub use connect::{ElfOpts, ProbeOpts, TargetOpts};
+pub use flash::{cmd_flash, FlashOpts};
 pub use uart::{cmd_uart, cmd_uart_with_input, UartOpts};
 pub use watch::{cmd_watch, WatchOpts};
 
@@ -142,6 +144,20 @@ pub enum Cmd {
             "不连接目标，只查询探针",
         ))]
         no_target: bool,
+    },
+
+    #[command(
+        about = tr(
+            "Flash an STM32F4 firmware (.elf/.bin) with read-back CRC-32 verification",
+            "烧录 STM32F4 固件（.elf/.bin），并逐字回读与 CRC-32 校验",
+        ),
+        help_template = template(),
+        disable_help_flag = true,
+        next_help_heading = options()
+    )]
+    Flash {
+        #[command(flatten)]
+        opts: FlashOpts,
     },
 
     #[command(
@@ -483,6 +499,7 @@ pub fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write, stop: &AtomicBool
     match cmd {
         Cmd::List { ask_serial } => probe::cmd_list(ask_serial, out),
         Cmd::Vars { elf, pattern } => memory::cmd_vars(&elf, pattern.as_deref(), out),
+        Cmd::Flash { opts } => flash::cmd_flash(&opts, out, err, stop),
         Cmd::Info { conn, no_target } => {
             let mut probe = open_probe(&conn.probe, err)?;
             let clock = (!no_target).then_some(conn.target.clock);

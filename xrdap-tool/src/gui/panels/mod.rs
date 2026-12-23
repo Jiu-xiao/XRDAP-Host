@@ -3,6 +3,7 @@
 mod connection;
 mod controls;
 mod elf_vars;
+mod flash;
 mod plot_panel;
 mod radio;
 mod watches;

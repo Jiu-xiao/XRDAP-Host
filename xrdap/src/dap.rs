@@ -55,6 +55,19 @@ const DP_WRITE_CTRL_STAT: u8 = 0x04;
 const DP_READ_CTRL_STAT: u8 = 0x06;
 const DP_WRITE_SELECT: u8 = 0x08;
 
+/// DAP_Transfer / DAP_TransferBlock 请求字节里的 AP 寄存器（APnDP=1，Bank 0）。
+const AP_WRITE_CSW: u8 = 0x01;
+const AP_READ_CSW: u8 = 0x03;
+const AP_WRITE_TAR: u8 = 0x05;
+const AP_WRITE_DRW: u8 = 0x0D;
+const AP_READ_DRW: u8 = 0x0F;
+
+/// ADIv5 AHB-AP CSW 默认值：MasterType=Debug、Privileged、Data、AddrInc=Single、Size=32-bit。
+const AP_CSW_WORD_INC: u32 = 0x2300_0012;
+const AP_CSW_MASK_SIZE_INC: u32 = 0x3F;
+/// ADIv5 MEM-AP 自动递增地址的 1 KiB 边界。
+const AP_AUTOINC_BOUNDARY: u32 = 0x400;
+
 const CSYSPWRUPREQ: u32 = 1 << 30;
 const CDBGPWRUPREQ: u32 = 1 << 28;
 const CSYSPWRUPACK: u32 = 1 << 31;
@@ -684,6 +697,208 @@ impl Probe {
             }
         }
         Ok(TargetInfo { dpidr })
+    }
+
+    // -------------------------------------------------------------- MEM-AP 块读写
+
+    /// 配置 `DAP_TransferConfigure`（用于提高 Flash 编程时的 SWD WAIT 重试次数）。
+    ///
+    /// Configure `DAP_TransferConfigure` (e.g. to raise the SWD WAIT retry count during flash programming).
+    pub fn transfer_configure(
+        &mut self,
+        idle_cycles: u8,
+        wait_retry: u16,
+        match_retry: u16,
+    ) -> Result<()> {
+        let mut req = vec![0x04, idle_cycles];
+        req.extend_from_slice(&wait_retry.to_le_bytes());
+        req.extend_from_slice(&match_retry.to_le_bytes());
+        self.expect_ok(&req, "DAP_TransferConfigure")
+    }
+
+    /// 清除 DP 的粘滞错误标志（ABORT 写 `0x1E`）。
+    ///
+    /// Clear sticky DP error flags by writing `0x1E` to ABORT.
+    pub fn clear_errors(&mut self) -> Result<()> {
+        let mut abort = vec![0x08, 0x00];
+        abort.extend_from_slice(&0x1Eu32.to_le_bytes());
+        self.expect_ok(&abort, "DAP_WriteABORT")
+    }
+
+    fn ap_select_bank0(&mut self) -> Result<()> {
+        self.dp_transfer(
+            DP_WRITE_SELECT,
+            Some(0),
+            tr("Writing DP SELECT", "写 DP SELECT"),
+        )?;
+        Ok(())
+    }
+
+    fn ap_set_csw_word_inc(&mut self) -> Result<()> {
+        self.ap_select_bank0()?;
+        let cur = self.dp_transfer(AP_READ_CSW, None, tr("Reading AP CSW", "读 AP CSW"))?;
+        let next = if (cur & 0xFF00_0000) == 0 {
+            AP_CSW_WORD_INC
+        } else {
+            (cur & !AP_CSW_MASK_SIZE_INC) | 0x12
+        };
+        if next != cur {
+            self.dp_transfer(AP_WRITE_CSW, Some(next), tr("Writing AP CSW", "写 AP CSW"))?;
+        }
+        Ok(())
+    }
+
+    fn ap_write_tar(&mut self, addr: u32) -> Result<()> {
+        self.dp_transfer(AP_WRITE_TAR, Some(addr), tr("Writing AP TAR", "写 AP TAR"))?;
+        Ok(())
+    }
+
+    fn transfer_block_write_raw(&mut self, words: &[u32]) -> Result<()> {
+        let count = words.len() as u16;
+        let mut req = Vec::with_capacity(5 + words.len() * 4);
+        req.push(0x06);
+        req.push(0x00);
+        req.extend_from_slice(&count.to_le_bytes());
+        req.push(AP_WRITE_DRW);
+        for &w in words {
+            req.extend_from_slice(&w.to_le_bytes());
+        }
+        let resp = self.simple(&req, "DAP_TransferBlock")?;
+        if resp.len() < 4 {
+            return Err(Error::protocol(trf!(
+                "DAP_TransferBlock write response is too short: {}",
+                "DAP_TransferBlock 写响应太短：{}",
+                vendor::hex(&resp)
+            )));
+        }
+        let done = u16::from_le_bytes([resp[1], resp[2]]);
+        let ack = resp[3] & 0x07;
+        if done != count || ack != 1 {
+            let reason = match ack {
+                2 => "WAIT",
+                4 => "FAULT",
+                7 => tr("no answer", "没有应答"),
+                _ => tr("error", "错误"),
+            };
+            return Err(Error::Target(trf!(
+                "DAP_TransferBlock write failed ({done}/{count} words, SWD ACK {reason})",
+                "DAP_TransferBlock 写入失败（{done}/{count} 字，SWD 应答 {reason}）"
+            )));
+        }
+        Ok(())
+    }
+
+    fn transfer_block_read_raw(&mut self, count: u16, out: &mut Vec<u32>) -> Result<()> {
+        let mut req = Vec::with_capacity(5);
+        req.push(0x06);
+        req.push(0x00);
+        req.extend_from_slice(&count.to_le_bytes());
+        req.push(AP_READ_DRW);
+        let resp = self.simple(&req, "DAP_TransferBlock")?;
+        let need = 4 + usize::from(count) * 4;
+        if resp.len() < 4 {
+            return Err(Error::protocol(trf!(
+                "DAP_TransferBlock read response is too short: {}",
+                "DAP_TransferBlock 读响应太短：{}",
+                vendor::hex(&resp)
+            )));
+        }
+        let done = u16::from_le_bytes([resp[1], resp[2]]);
+        let ack = resp[3] & 0x07;
+        if done != count || ack != 1 || resp.len() < need {
+            let reason = match ack {
+                2 => "WAIT",
+                4 => "FAULT",
+                7 => tr("no answer", "没有应答"),
+                _ => tr("error", "错误"),
+            };
+            return Err(Error::Target(trf!(
+                "DAP_TransferBlock read failed ({done}/{count} words, SWD ACK {reason})",
+                "DAP_TransferBlock 读取失败（{done}/{count} 字，SWD 应答 {reason}）"
+            )));
+        }
+        for i in 0..usize::from(count) {
+            out.push(le_u32(&resp, 4 + i * 4));
+        }
+        Ok(())
+    }
+
+    /// 经 ADIv5 MEM-AP（`DAP_TransferBlock`）按 32 位字连续写入目标内存。
+    /// 自动遵守 `packet_size`、`max_words_per_pkt` 以及 1 KiB `TAR` 自动递增边界。
+    ///
+    /// Write 32-bit words continuously via ADIv5 MEM-AP (`DAP_TransferBlock`), respecting
+    /// `packet_size`, `max_words_per_pkt`, and the 1 KiB `TAR` auto-increment boundary.
+    pub fn write_block_words(
+        &mut self,
+        addr: u32,
+        words: &[u32],
+        max_words_per_pkt: usize,
+    ) -> Result<()> {
+        if !addr.is_multiple_of(4) {
+            return Err(Error::usage(trf!(
+                "Block write address 0x{addr:08X} is not 4-byte aligned",
+                "块写地址 0x{addr:08X} 没有按 4 字节对齐"
+            )));
+        }
+        if words.is_empty() {
+            return Ok(());
+        }
+        let pkt_cap = self.packet_size.saturating_sub(5) / 4;
+        let cap = pkt_cap.min(max_words_per_pkt).max(1);
+        self.ap_set_csw_word_inc()?;
+        let mut idx = 0usize;
+        while idx < words.len() {
+            let cur_addr = addr.wrapping_add((idx * 4) as u32);
+            let to_1k =
+                ((AP_AUTOINC_BOUNDARY - (cur_addr & (AP_AUTOINC_BOUNDARY - 1))) / 4) as usize;
+            let n = (words.len() - idx)
+                .min(cap)
+                .min(to_1k)
+                .min(u16::MAX as usize);
+            self.ap_write_tar(cur_addr)?;
+            self.transfer_block_write_raw(&words[idx..idx + n])?;
+            idx += n;
+        }
+        Ok(())
+    }
+
+    /// 经 ADIv5 MEM-AP（`DAP_TransferBlock`）按 32 位字连续读取目标内存。
+    ///
+    /// Read 32-bit words continuously via ADIv5 MEM-AP (`DAP_TransferBlock`), respecting
+    /// `packet_size`, `max_words_per_pkt`, and the 1 KiB `TAR` auto-increment boundary.
+    pub fn read_block_words(
+        &mut self,
+        addr: u32,
+        word_count: usize,
+        max_words_per_pkt: usize,
+    ) -> Result<Vec<u32>> {
+        if !addr.is_multiple_of(4) {
+            return Err(Error::usage(trf!(
+                "Block read address 0x{addr:08X} is not 4-byte aligned",
+                "块读地址 0x{addr:08X} 没有按 4 字节对齐"
+            )));
+        }
+        let mut out = Vec::with_capacity(word_count);
+        if word_count == 0 {
+            return Ok(out);
+        }
+        let pkt_cap = self.packet_size.saturating_sub(4) / 4;
+        let cap = pkt_cap.min(max_words_per_pkt).max(1);
+        self.ap_set_csw_word_inc()?;
+        let mut idx = 0usize;
+        while idx < word_count {
+            let cur_addr = addr.wrapping_add((idx * 4) as u32);
+            let to_1k =
+                ((AP_AUTOINC_BOUNDARY - (cur_addr & (AP_AUTOINC_BOUNDARY - 1))) / 4) as usize;
+            let n = (word_count - idx)
+                .min(cap)
+                .min(to_1k)
+                .min(u16::MAX as usize);
+            self.ap_write_tar(cur_addr)?;
+            self.transfer_block_read_raw(n as u16, &mut out)?;
+            idx += n;
+        }
+        Ok(out)
     }
 
     // -------------------------------------------------------------- 厂商命令

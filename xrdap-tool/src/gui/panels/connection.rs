@@ -324,7 +324,7 @@ impl App {
         }
         let halted = matches!(&self.core, Some(Ok(s)) if s.state == CoreState::Halted);
         let mut cmd = None;
-        ui.add_enabled_ui(!self.core_busy, |ui| {
+        ui.add_enabled_ui(!self.core_busy && !self.flash_busy, |ui| {
             ui.horizontal(|ui| {
                 if halted {
                     if ui.button(tr("Resume", "继续")).clicked() {
