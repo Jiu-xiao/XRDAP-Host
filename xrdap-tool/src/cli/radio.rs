@@ -283,17 +283,25 @@ pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliRe
             use control::RadioRoleSetting as Role;
             let (mut settings, mut summary, mut peers) = probe.radio_peers()?;
             if mode.as_deref() != Some("host") && (alias.is_some() || link.is_some()) {
-                return Err("Alias and link require host mode".into());
+                return Err(tr(
+                    "Alias and link require host mode",
+                    "别名和链路 ID 只能用于主机模式",
+                )
+                .into());
             }
             let selected = if let Some(name) = alias {
-                let serial = opts
-                    .probe
-                    .as_deref()
-                    .and_then(|s| s.strip_prefix("usb:XRobot-XRDAP-"));
-                if !serial
-                    .is_some_and(|s| s.len() == 12 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-                {
-                    return Err("Alias requires -p usb:XRobot-XRDAP-<full MAC>".into());
+                let requested_serial = opts.probe.as_deref().and_then(|s| s.strip_prefix("usb:"));
+                let serial_matches = requested_serial.is_some_and(|serial| {
+                    serial.strip_prefix("XRobot-XRDAP-").is_some_and(|mac| {
+                        mac.len() == 12 && mac.bytes().all(|c| c.is_ascii_hexdigit())
+                    }) && probe.usb_serial() == Some(serial)
+                });
+                if !serial_matches {
+                    return Err(tr(
+                        "Alias requires -p usb:XRobot-XRDAP-<full MAC> matching the open probe",
+                        "按别名选择须使用 -p usb:XRobot-XRDAP-<完整 MAC>，且与已打开的探针一致",
+                    )
+                    .into());
                 }
                 let peer =
                     unique_alias(name, &peers).ok_or("Missing, empty or ambiguous paired alias")?;
@@ -312,11 +320,15 @@ pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliRe
             let expected = peers
                 .iter()
                 .find(|p| Some(p.slot) == slot && p.valid)
-                .map(|p| (p.peer_uid, p.link_id));
+                .cloned();
             if link.as_ref().is_some_and(|id| {
-                !expected.is_some_and(|(_, n)| format!("{n:08X}").eq_ignore_ascii_case(id))
+                id.len() != 8
+                    || !id.bytes().all(|c| c.is_ascii_hexdigit())
+                    || !expected
+                        .as_ref()
+                        .is_some_and(|p| format!("{:08X}", p.link_id).eq_ignore_ascii_case(id))
             }) {
-                return Err("Pairing link mismatch".into());
+                return Err(tr("Pairing link mismatch", "配对链路 ID 不匹配").into());
             }
             let requested = match (mode.as_deref(), &slot, mac) {
                 (Some("remote"), None, None) => Some(Role::Remote),
@@ -325,8 +337,8 @@ pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliRe
                 (Some("local"), None, None) => Some(Role::Local),
                 (Some("host"), Some(i), Some(uid))
                     if !settings.safe_mode
-                        && peers.iter().any(|p| {
-                            p.valid && p.slot == *i && p.short_uid().eq_ignore_ascii_case(uid)
+                        && expected.as_ref().is_some_and(|p| {
+                            p.slot == *i && p.short_uid().eq_ignore_ascii_case(uid)
                         }) =>
                 {
                     Some(Role::Host)
@@ -337,20 +349,12 @@ pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliRe
                 if settings.pair_state == RadioPairState::Running {
                     return Err("Pairing in progress".into());
                 }
-                if let Some(i) = &slot {
-                    let peer = peers
-                        .iter()
-                        .find(|p| p.slot == *i && p.valid)
-                        .ok_or("Missing peer slot")?;
-                    if summary.active_slot != *i && probe.radio_select_checked(peer)? != (*i, true)
-                    {
-                        return Err("Slot change failed".into());
+                if let Some(peer) = &expected {
+                    if summary.active_slot != peer.slot {
+                        probe.radio_select_checked(peer)?;
                     }
                 }
-                if settings.role_setting != role {
-                    let ack = probe.control(&[control::OP_RADIO_SET_ROLE, role as u8])?;
-                    control::parse_radio_simple_ack(control::OP_RADIO_SET_ROLE, &ack)?;
-                }
+                probe.radio_set_role_checked(role, expected.as_ref())?;
                 (settings, summary, peers) = probe.radio_peers()?;
                 if settings.role_setting != role || slot.is_some_and(|i| summary.active_slot != i) {
                     return Err("Route readback failed".into());
@@ -362,7 +366,9 @@ pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliRe
                 .ok_or("Missing active slot")?;
             if requested.is_some()
                 && (settings.pair_state == RadioPairState::Running
-                    || expected.is_some_and(|id| id != (active.peer_uid, active.link_id))
+                    || expected
+                        .as_ref()
+                        .is_some_and(|peer| !active.same_binding(peer))
                     || alias
                         .as_ref()
                         .is_some_and(|name| unique_alias(name, &peers).map(|p| p.slot) != slot))
@@ -598,6 +604,70 @@ pub fn cmd_radio(probe: &mut Probe, op: &RadioCmd, out: &mut dyn Write) -> CliRe
 mod tests {
     use super::*;
     use xrdap::raw::control::RadioRole;
+
+    #[test]
+    fn alias_route_pins_the_open_usb_probe() {
+        use clap::Parser;
+        use xrdap::raw::transport::Transport;
+        use xrdap_sim::{Link, Sim, SERIAL};
+
+        struct UsbLink(Link);
+
+        impl Transport for UsbLink {
+            fn describe(&self) -> String {
+                "simulated USB control interface".into()
+            }
+
+            fn usb_serial(&self) -> Option<&str> {
+                Some(SERIAL)
+            }
+
+            fn send(&mut self, _: &[u8]) -> xrdap::Result<()> {
+                panic!("local route must not send DAP INFO to the remote target")
+            }
+
+            fn recv(&mut self, _: Duration) -> xrdap::Result<Vec<u8>> {
+                unreachable!()
+            }
+
+            fn control(&mut self, request: &[u8]) -> xrdap::Result<Option<Vec<u8>>> {
+                self.0.control(request)
+            }
+        }
+
+        let sim = Sim::new();
+        sim.enable_radio_slots(0, 3, [false; 8]);
+        let mut p = Probe::new(Box::new(UsbLink(sim.link())), Duration::from_secs(1));
+        p.radio_set_alias(1, "bench-a").unwrap();
+        let route = |probe: &mut Probe, usb: &str| {
+            let cli = super::super::Cli::try_parse_from([
+                "xrdap", "radio", "route", "-p", usb, "host", "--alias", "bench-a",
+            ])
+            .unwrap();
+            let Some(super::super::Cmd::Radio { op }) = cli.cmd else {
+                panic!("Not a radio command");
+            };
+            let mut out = Vec::new();
+            cmd_radio(probe, &op, &mut out).map(|()| String::from_utf8(out).unwrap())
+        };
+        assert!(route(&mut p, "usb:XRobot-XRDAP-000000000000").is_err());
+        assert_eq!(p.radio_peers_summary().unwrap().active_slot, 0);
+        assert!(!sim.control_requests().iter().any(|r| {
+            matches!(
+                r.first(),
+                Some(&control::OP_RADIO_SELECT_SLOT | &control::OP_RADIO_SET_ROLE)
+            )
+        }));
+        let output = route(&mut p, &format!("usb:{SERIAL}")).unwrap();
+        assert!(output.starts_with("route HOST 1 0\n"));
+        let (_, _, slots) = p.radio_peers().unwrap();
+        // A different process can change a binding after the GUI displays it.
+        // An alias change deliberately invalidates the displayed snapshot.
+        p.radio_set_alias(1, "renamed").unwrap();
+        assert!(p
+            .radio_set_role_checked(control::RadioRoleSetting::Host, Some(&slots[1]))
+            .is_err());
+    }
 
     #[test]
     fn resolves_slot_by_index_or_alias() {

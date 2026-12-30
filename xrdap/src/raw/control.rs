@@ -1039,6 +1039,21 @@ pub fn parse_radio_peer_summary(op: u8, resp: &[u8]) -> Result<RadioPeerSummary>
             resp.len()
         )));
     }
+    let count = resp[2];
+    let active = resp[3];
+    let valid = resp[4];
+    let online = resp[5];
+    if !(1..=RADIO_MAX_SLOTS).contains(&count)
+        || active >= count
+        || u16::from(valid) >= (1u16 << count)
+        || online & !valid != 0
+    {
+        return Err(Error::protocol(trf!(
+            "Radio peer summary has invalid slot indices or masks: {}",
+            "无线槽位摘要的槽位编号或掩码无效：{}",
+            hex(resp)
+        )));
+    }
     let mut rssi = [None; 8];
     for (i, dst) in rssi.iter_mut().enumerate() {
         let raw = resp[6 + i] as i8;
@@ -1390,6 +1405,11 @@ mod tests {
         assert_eq!(sum.active_slot, 2);
         assert_eq!(sum.rssi[2], Some(-43));
         assert_eq!(sum.rssi[0], None);
+        for (index, invalid) in [(2, 9), (3, 8), (4, 1), (5, 0b0000_1000)] {
+            let mut malformed = sum_raw;
+            malformed[index] = invalid;
+            assert!(parse_radio_peer_summary(OP_RADIO_SCAN_PEERS, &malformed).is_err());
+        }
 
         let mut slot_raw = [0u8; RADIO_PEER_SLOT_SIZE];
         slot_raw[0] = OP_RADIO_PEERS;

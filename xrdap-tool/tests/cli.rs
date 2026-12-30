@@ -50,8 +50,12 @@ fn xrdap_to(
     out: &mut dyn Write,
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    // 探针选项挂在子命令上：wifi 再下一级
-    let at = if args.first() == Some(&"wifi") { 2 } else { 1 };
+    // Wi-Fi 和 radio 的探针选项在各自的子命令下。
+    let at = if matches!(args.first(), Some(&("wifi" | "radio"))) {
+        2
+    } else {
+        1
+    };
     let mut argv = vec!["xrdap"];
     argv.extend_from_slice(&args[..at]);
     argv.extend_from_slice(&["-p", host]);
@@ -59,6 +63,68 @@ fn xrdap_to(
     let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
     let mut err = Vec::new();
     run(cli, out, &mut err, stop).map_err(|e| format!("错误：{e}"))
+}
+
+#[test]
+fn radio_route_reads_back_identity_and_preserves_machine_output() {
+    use xrdap::raw::control::{OP_RADIO_SELECT_SLOT, OP_RADIO_SET_ROLE};
+
+    let (sim, host) = sim();
+    sim.enable_radio_slots(0, 3, [false; 8]);
+    let change_route = |link_id| {
+        xrdap(
+            &host,
+            &[
+                "radio",
+                "route",
+                "host",
+                "--slot",
+                "1",
+                "--mac",
+                "aa0000000001",
+                "--link",
+                link_id,
+            ],
+        )
+    };
+    // Wrong binding must fail without selecting the target or persisting a role.
+    assert!(change_route("00001000").is_err());
+    assert!(!sim
+        .control_requests()
+        .iter()
+        .any(|r| { matches!(r.first(), Some(&OP_RADIO_SELECT_SLOT | &OP_RADIO_SET_ROLE)) }));
+    let table = "peer 0 AA0000000000 00001000\npeer 1 AA0000000001 00001001\n";
+    assert_eq!(
+        change_route("00001001").unwrap(),
+        format!("route HOST 1 0\n{table}")
+    );
+    assert_eq!(
+        xrdap(&host, &["radio", "route"]).unwrap(),
+        format!("route HOST 1 0\n{table}"),
+    );
+    assert_eq!(
+        xrdap(&host, &["radio", "route", "local"]).unwrap(),
+        format!("route LOCAL 1 0\n{table}"),
+    );
+}
+
+#[test]
+fn radio_cycle_and_alias_round_trip() {
+    let (sim, host) = sim();
+    assert!(xrdap(&host, &["radio", "cycle"]).is_err());
+    sim.enable_radio_slots(0, 3, [true; 8]);
+    assert_eq!(xrdap(&host, &["radio", "cycle"]).unwrap(), "paired\n");
+    assert_eq!(
+        xrdap(&host, &["radio", "cycle", "limit", "3"]).unwrap(),
+        "limit 3\n"
+    );
+    assert_eq!(xrdap(&host, &["radio", "cycle"]).unwrap(), "limit 3\n");
+    assert!(xrdap(&host, &["radio", "alias", "1", "bench-a"]).is_ok());
+    assert!(xrdap(&host, &["radio", "alias", "0", "bench-a"]).is_err());
+    assert!(xrdap(&host, &["radio", "select", "bench-a"]).is_ok());
+    assert!(xrdap(&host, &["radio", "alias", "1"]).is_ok());
+    assert!(xrdap(&host, &["radio", "select", "bench-a"]).is_err());
+    assert!(xrdap(&host, &["radio", "route", "host", "--alias", "bench-a"]).is_err());
 }
 
 #[test]

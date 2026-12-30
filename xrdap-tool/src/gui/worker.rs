@@ -10,7 +10,7 @@ use xrdap::dap::Probe;
 use xrdap::expr::Target;
 use xrdap::lang::tr;
 use xrdap::open::{self, OpenOptions};
-use xrdap::raw::control::{self, RadioRoleSetting};
+use xrdap::raw::control::RadioRoleSetting;
 use xrdap::share::{Event as ShareEvent, Protocol, Share};
 use xrdap::trf;
 use xrdap::watch::{HostFrame, Sampler, Stats, Var};
@@ -220,52 +220,6 @@ fn core_cmd(probe: &mut Probe, cmd: CoreCmd) -> Event {
 
 fn wifi_status(probe: &mut Probe) -> Event {
     Event::WifiStatus(probe.wifi_status().map_err(|e| e.to_string()))
-}
-
-fn set_radio_route(
-    probe: &mut Probe,
-    role: RadioRoleSetting,
-    expected: &RadioPeerSlot,
-) -> Result<(), String> {
-    let verify = |probe: &mut Probe, readback: bool| -> Result<(), String> {
-        let (settings, summary, slots) = probe.radio_peers().map_err(|e| e.to_string())?;
-        if settings.pair_state == RadioPairState::Running
-            || (readback && settings.role_setting != role)
-            || summary.active_slot != expected.slot
-            || !slots.iter().any(|p| {
-                p.slot == expected.slot
-                    && p.valid == expected.valid
-                    && p.peer_uid == expected.peer_uid
-                    && p.link_id == expected.link_id
-                    && p.alias == expected.alias
-            })
-            || (role == RadioRoleSetting::Host
-                && (!expected.valid
-                    || settings.safe_mode
-                    || (readback
-                        && (!settings.paired
-                            || settings.role != control::RadioRole::Host
-                            || settings.peer_uid != expected.peer_uid
-                            || settings.link_id != expected.link_id))))
-            || (readback
-                && role == RadioRoleSetting::Local
-                && settings.role != control::RadioRole::Local)
-        {
-            return Err(tr(
-                "Route or peer changed. Refresh the slots.",
-                "路由或对端已改变，请刷新槽位",
-            )
-            .into());
-        }
-        Ok(())
-    };
-    verify(probe, false)?;
-    let op = control::OP_RADIO_SET_ROLE;
-    let ack = probe
-        .control(&[op, role as u8])
-        .map_err(|e| e.to_string())?;
-    control::parse_radio_simple_ack(op, &ack).map_err(|e| e.to_string())?;
-    verify(probe, true)
 }
 
 fn query_radio_peers(probe: &mut Probe) -> Event {
@@ -628,7 +582,10 @@ pub fn run(
                         p.disconnect();
                         target_attached = false;
                     }
-                    match set_radio_route(p, role, &expected) {
+                    match p.radio_set_role_checked(
+                        role,
+                        (role == RadioRoleSetting::Host).then_some(&expected),
+                    ) {
                         Ok(())
                             if matches!(role, RadioRoleSetting::Local | RadioRoleSetting::Host) =>
                         {
@@ -638,8 +595,9 @@ pub fn run(
                             tr("Target detached", "已断开目标").into()
                         ))),
                         Err(e) => {
-                            send(Event::Target(Err(e.clone())));
-                            send(failed(Op::Radio, e));
+                            let msg = e.to_string();
+                            send(Event::Target(Err(msg.clone())));
+                            send(failed(Op::Radio, msg));
                         }
                     }
                     send(query_radio_peers(p));
@@ -665,8 +623,10 @@ pub fn run(
                             send(query_radio_peers(p));
                         }
                         Err(e) => {
-                            send(Event::Target(Err(e.to_string())));
-                            send(failed(Op::Radio, e.to_string()));
+                            let msg = e.to_string();
+                            send(Event::Target(Err(msg.clone())));
+                            send(failed(Op::Radio, msg));
+                            send(query_radio_peers(p));
                         }
                     }
                 }

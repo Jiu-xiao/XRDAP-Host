@@ -265,6 +265,11 @@ impl Probe {
         self.t.describe()
     }
 
+    /// The descriptor serial of the USB interface this handle actually opened.
+    pub fn usb_serial(&self) -> Option<&str> {
+        self.t.usb_serial()
+    }
+
     /// 探针报告的 DAP 包长（查询过 [`Probe::query_packet_size`] 之后才准确）。
     ///
     /// The probe's DAP packet size (accurate after [`Probe::query_packet_size`]).
@@ -880,14 +885,26 @@ impl Probe {
                 | control::OP_DIAG
                 | control::OP_RADIO_SELECT_SLOT
                 | control::OP_RADIO_SET_ROLE
-        ) && self.t.describe().starts_with("USB XRobot-XRDAP-");
-        if local_route
-            && matches!(
-                request[0],
-                control::OP_RADIO_SELECT_SLOT | control::OP_RADIO_SET_ROLE
-            )
-        {
-            self.radio_settings()?;
+                | control::OP_RADIO_SET_ALIAS
+                | control::OP_RADIO_CLEAR_SLOT
+                | control::OP_RADIO_PAIR
+                | control::OP_RADIO_CYCLE
+        ) && self
+            .usb_serial()
+            .is_some_and(|s| s.starts_with("XRobot-XRDAP-"));
+        let local_mutation = matches!(
+            request[0],
+            control::OP_RADIO_SELECT_SLOT
+                | control::OP_RADIO_SET_ROLE
+                | control::OP_RADIO_SET_ALIAS
+                | control::OP_RADIO_CLEAR_SLOT
+                | control::OP_RADIO_PAIR
+        ) || (request[0] == control::OP_RADIO_CYCLE && request.len() > 1);
+        if local_route && local_mutation {
+            let state = self.radio_settings()?;
+            if state.pair_state == control::RadioPairState::Running {
+                return Err(Error::usage(tr("Pairing in progress", "正在配对")));
+            }
         }
         if !local_route
             && !self
@@ -1016,16 +1033,31 @@ impl Probe {
     pub fn radio_peer_slot(&mut self, slot: u8) -> Result<RadioPeerSlot> {
         let req = control::radio_peer_slot_request(slot)?;
         let resp = self.control(&req)?;
-        control::parse_radio_peer_slot(&resp)
+        let answer = control::parse_radio_peer_slot(&resp)?;
+        if answer.slot != slot {
+            return Err(Error::protocol(tr(
+                "Peer response does not match the requested slot",
+                "单槽应答与所查询的槽位不一致",
+            )));
+        }
+        Ok(answer)
     }
 
     pub fn radio_peers(&mut self) -> Result<(RadioSettings, RadioPeerSummary, Vec<RadioPeerSlot>)> {
         let settings = self.radio_settings()?;
         let summary = self.radio_peers_summary()?;
-        let count = summary.slot_count.min(control::RADIO_MAX_SLOTS);
-        let mut slots = Vec::with_capacity(usize::from(count));
-        for idx in 0..count {
-            slots.push(self.radio_peer_slot(idx)?);
+        let mut slots = Vec::with_capacity(usize::from(summary.slot_count));
+        for idx in 0..summary.slot_count {
+            let slot = self.radio_peer_slot(idx)?;
+            if slot.active != (idx == summary.active_slot)
+                || slot.valid != (summary.valid_mask & (1 << idx) != 0)
+            {
+                return Err(Error::protocol(tr(
+                    "Peer table changed while reading; refresh before retrying",
+                    "读取过程中槽位表已改变，请刷新后重试",
+                )));
+            }
+            slots.push(slot);
         }
         Ok((settings, summary, slots))
     }
@@ -1063,6 +1095,57 @@ impl Probe {
             return Err(Error::usage(tr("Slot readback mismatch", "槽位回读不一致")));
         }
         Ok(ack)
+    }
+
+    /// Persist a role and read it back. A HOST mutation requires a snapshot of
+    /// the active binding, checked immediately before and again after the write.
+    ///
+    /// The legacy wire protocol cannot atomically compare and change binding.
+    /// After an error, re-read the actual route before using the probe.
+    pub fn radio_set_role_checked(
+        &mut self,
+        role: control::RadioRoleSetting,
+        expected: Option<&RadioPeerSlot>,
+    ) -> Result<()> {
+        use control::{RadioRole, RadioRoleSetting as Role};
+
+        let verify = |probe: &mut Self, readback: bool| -> Result<RadioSettings> {
+            let (settings, summary, slots) = probe.radio_peers()?;
+            let matching_active = expected.is_some_and(|peer| {
+                peer.valid
+                    && peer.slot == summary.active_slot
+                    && slots.iter().any(|p| p.same_binding(peer))
+            });
+            let host_mismatch = role == Role::Host
+                && (!matching_active
+                    || settings.safe_mode
+                    || (readback
+                        && (!settings.paired
+                            || settings.role != RadioRole::Host
+                            || expected.is_none_or(|peer| {
+                                settings.peer_uid != peer.peer_uid
+                                    || settings.link_id != peer.link_id
+                            }))));
+            if settings.pair_state == control::RadioPairState::Running
+                || host_mismatch
+                || (readback && settings.role_setting != role)
+                || (readback && role == Role::Local && settings.role != RadioRole::Local)
+            {
+                return Err(Error::usage(tr(
+                    "Route or peer changed; refresh before retrying",
+                    "路由或对端已改变，请刷新后重试",
+                )));
+            }
+            Ok(settings)
+        };
+        let before = verify(self, false)?;
+        if before.role_setting != role {
+            let op = control::OP_RADIO_SET_ROLE;
+            let reply = self.control(&[op, role as u8])?;
+            control::parse_radio_simple_ack(op, &reply)?;
+        }
+        verify(self, true)?;
+        Ok(())
     }
 
     pub fn radio_set_alias(&mut self, slot: u8, alias: &str) -> Result<()> {
@@ -1110,6 +1193,12 @@ impl Probe {
             .ok_or_else(|| Error::usage("Missing peer slot"))?;
         let resp = self.control(&req)?;
         control::parse_radio_simple_ack(control::OP_RADIO_SET_ALIAS, &resp)?;
+        if resp.get(2).is_some_and(|reported| *reported != slot) {
+            return Err(Error::protocol(tr(
+                "Alias response does not match the requested slot",
+                "别名应答与所修改的槽位不一致",
+            )));
+        }
         let (_, _, after) = self.radio_peers()?;
         if !after.iter().any(|p| {
             p.slot == slot
@@ -1168,10 +1257,16 @@ mod tests {
 
     #[test]
     fn usb_radio_route_survives_offline_peer() {
-        struct Offline(bool);
+        struct Offline {
+            supported: bool,
+            pairing: bool,
+        }
         impl Transport for Offline {
             fn describe(&self) -> String {
-                "USB XRobot-XRDAP-001122334455".into()
+                "Test route endpoint".into()
+            }
+            fn usb_serial(&self) -> Option<&str> {
+                Some("XRobot-XRDAP-001122334455")
             }
             fn send(&mut self, _: &[u8]) -> Result<()> {
                 panic!("route must not use the remote DAP endpoint")
@@ -1182,18 +1277,36 @@ mod tests {
             fn control(&mut self, req: &[u8]) -> Result<Option<Vec<u8>>> {
                 match req {
                     [control::OP_RADIO_SETTINGS] => {
-                        let mut reply = vec![0; if self.0 { 24 } else { 2 }];
+                        let mut reply = vec![0; if self.supported { 24 } else { 2 }];
                         reply[0] = req[0];
+                        if self.supported && self.pairing {
+                            reply[7] = control::RadioPairState::Running as u8;
+                        }
                         Ok(Some(reply))
                     }
-                    [control::OP_RADIO_SET_ROLE, 1] if self.0 => Ok(Some(vec![req[0], 0])),
+                    [control::OP_RADIO_SET_ROLE, 1] if self.supported && !self.pairing => {
+                        Ok(Some(vec![req[0], 0]))
+                    }
+                    [control::OP_RADIO_CYCLE] => Ok(Some(vec![req[0], 0, 2, 3])),
+                    [control::OP_RADIO_CYCLE, 0, 8] if self.supported && !self.pairing => {
+                        Ok(Some(vec![req[0], 0, 0, 8]))
+                    }
                     _ => panic!("unexpected or unvalidated mutation"),
                 }
             }
         }
-        for valid in [true, false] {
-            let mut p = Probe::new(Box::new(Offline(valid)), Duration::from_secs(1));
-            assert_eq!(p.control(&[control::OP_RADIO_SET_ROLE, 1]).is_ok(), valid);
+        for (supported, pairing) in [(true, false), (true, true), (false, false)] {
+            let mut p = Probe::new(
+                Box::new(Offline { supported, pairing }),
+                Duration::from_secs(1),
+            );
+            let writable = supported && !pairing;
+            assert_eq!(
+                p.control(&[control::OP_RADIO_SET_ROLE, 1]).is_ok(),
+                writable
+            );
+            assert_eq!(p.radio_cycle(None).unwrap(), Some((2, 3)));
+            assert_eq!(p.radio_cycle(Some((0, 8))).is_ok(), writable);
         }
     }
 
