@@ -255,7 +255,8 @@ fn resolve_slot_target(target: &str, slots: &[RadioPeerSlot]) -> Option<u8> {
     let trimmed = target.trim();
     if let Ok(idx) = trimmed.parse::<u8>() {
         if idx < control::RADIO_MAX_SLOTS {
-            return (!slots.iter().any(|s| s.alias == trimmed)).then_some(idx);
+            // Keep the numeric-slot syntax compatible with existing persisted aliases.
+            return Some(idx);
         }
     }
     unique_alias(trimmed, slots).map(|s| s.slot)
@@ -699,7 +700,11 @@ mod tests {
 
         let mut duplicate = slots.clone();
         duplicate[1].alias = "0".into();
-        assert_eq!(resolve_slot_target("0", &duplicate), None);
+        // Legacy numeric aliases must never shadow explicit numeric slots.
+        assert_eq!(resolve_slot_target("0", &duplicate), Some(0));
+        duplicate[0].alias = "0".into();
+        assert_eq!(resolve_slot_target("0", &duplicate), Some(0));
+        duplicate[0].alias = "stm32g4".into();
         duplicate[1].alias = "stm32g4".into();
         assert!(unique_alias("stm32g4", &duplicate).is_none());
         duplicate[0].valid = false;
