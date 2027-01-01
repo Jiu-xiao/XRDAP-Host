@@ -18,6 +18,8 @@ use crate::{trf, Error, Result};
 
 /// 控制口操作码：读取 RadioLink 设置（`Radio::Op::kSettings`）。
 pub const OP_RADIO_SETTINGS: u8 = 0x13;
+/// Persist the radio routing role (AUTO, LOCAL, HOST or REMOTE).
+pub const OP_RADIO_SET_ROLE: u8 = 0x14;
 /// 控制口操作码：忘掉当前槽位配对（`Radio::Op::kUnpair`）。
 pub const OP_RADIO_UNPAIR: u8 = 0x16;
 /// 控制口操作码：开始配对（`Radio::Op::kPair`，多槽探针可附带目标槽位）。
@@ -32,6 +34,8 @@ pub const OP_RADIO_SET_ALIAS: u8 = 0x23;
 pub const OP_RADIO_CLEAR_SLOT: u8 = 0x24;
 /// 控制口操作码：对所有已配对槽位执行无破坏性在线与 RSSI 扫描（`Radio::Op::kScanPeers`）。
 pub const OP_RADIO_SCAN_PEERS: u8 = 0x25;
+/// Lite multi-slot extension. Mode 0 paired, 1 all, 2 bounded.
+pub const OP_RADIO_CYCLE: u8 = 0x26;
 
 /// 控制口操作码：经无线链路转发一个控制请求到远端探针（`Radio::Op::kForward`）。
 ///
@@ -861,6 +865,15 @@ pub struct RadioPeerSlot {
 }
 
 impl RadioPeerSlot {
+    /// Ignore only transient presence, RSSI and selection changes.
+    pub fn same_binding(&self, other: &Self) -> bool {
+        self.slot == other.slot
+            && self.valid == other.valid
+            && self.link_id == other.link_id
+            && self.peer_uid == other.peer_uid
+            && self.alias == other.alias
+    }
+
     /// 前 6 字节 MAC（12 位大写十六进制），与探针序列号前缀一致。
     pub fn short_uid(&self) -> String {
         if !self.valid {
@@ -1024,6 +1037,21 @@ pub fn parse_radio_peer_summary(op: u8, resp: &[u8]) -> Result<RadioPeerSummary>
             "Radio peer summary (0x{op:02X}) is too short ({} bytes, expected {RADIO_PEER_SUMMARY_SIZE})",
             "无线槽位摘要（0x{op:02X}）太短（{} 字节，需要 {RADIO_PEER_SUMMARY_SIZE}）",
             resp.len()
+        )));
+    }
+    let count = resp[2];
+    let active = resp[3];
+    let valid = resp[4];
+    let online = resp[5];
+    if !(1..=RADIO_MAX_SLOTS).contains(&count)
+        || active >= count
+        || u16::from(valid) >= (1u16 << count)
+        || online & !valid != 0
+    {
+        return Err(Error::protocol(trf!(
+            "Radio peer summary has invalid slot indices or masks: {}",
+            "无线槽位摘要的槽位编号或掩码无效：{}",
+            hex(resp)
         )));
     }
     let mut rssi = [None; 8];
@@ -1377,6 +1405,11 @@ mod tests {
         assert_eq!(sum.active_slot, 2);
         assert_eq!(sum.rssi[2], Some(-43));
         assert_eq!(sum.rssi[0], None);
+        for (index, invalid) in [(2, 9), (3, 8), (4, 1), (5, 0b0000_1000)] {
+            let mut malformed = sum_raw;
+            malformed[index] = invalid;
+            assert!(parse_radio_peer_summary(OP_RADIO_SCAN_PEERS, &malformed).is_err());
+        }
 
         let mut slot_raw = [0u8; RADIO_PEER_SLOT_SIZE];
         slot_raw[0] = OP_RADIO_PEERS;

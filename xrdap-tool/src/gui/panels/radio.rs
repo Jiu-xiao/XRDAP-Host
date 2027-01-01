@@ -1,12 +1,13 @@
-//! 探针的 1 对多无线配对槽位面板（仅 RMLINK-S3 支持；普通 1:1 或 Wi-Fi 探针自动收起）。
+//! 探针的 1 对多无线配对槽位面板（RMLINK-S3 和 Lite 多槽固件支持；普通 1:1 或 Wi-Fi 探针自动收起）。
 
 use eframe::egui::{self, Color32, RichText};
 use xrdap::lang::tr;
+use xrdap::raw::control::{RadioPairState, RadioRoleSetting as Role};
 use xrdap::trf;
 
 use super::super::app::App;
 use super::super::theme;
-use super::super::worker::Cmd;
+use super::super::worker::{Cmd, RadioPanelData};
 
 impl App {
     pub(super) fn ui_radio(&mut self, ui: &mut egui::Ui) {
@@ -33,6 +34,15 @@ impl App {
                         ui,
                         trf!("Cannot read radio slots: {e}", "读取无线槽位失败：{e}"),
                     );
+                    if ui
+                        .add_enabled(
+                            !self.radio_busy && !self.sampling,
+                            egui::Button::new(tr("Refresh", "刷新")),
+                        )
+                        .clicked()
+                    {
+                        cmd = Some(Cmd::RadioRefresh);
+                    }
                 }
                 Some(Ok(data)) => {
                     let state_str = if data.settings.pair_state == xrdap::RadioPairState::Running {
@@ -60,6 +70,7 @@ impl App {
                     );
                     let disabled = self.radio_busy || self.sampling;
                     ui.add_enabled_ui(!disabled, |ui| {
+                        cmd = role_buttons(ui, data).or_else(|| cycle_settings(ui, data));
                         ui.horizontal(|ui| {
                             if ui
                                 .button(tr("Scan online", "扫描在线"))
@@ -119,7 +130,7 @@ impl App {
                                         .clicked()
                                         && !slot.active
                                     {
-                                        cmd = Some(Cmd::RadioSelect(idx));
+                                        cmd = Some(Cmd::RadioSelect(slot.clone()));
                                     }
 
                                     let edit = &mut self.radio_aliases[usize::from(idx) & 7];
@@ -132,7 +143,7 @@ impl App {
                                         resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                     if enter_save || (*edit != slot.alias && ui.small_button(tr("Set", "改名")).clicked())
                                     {
-                                        cmd = Some(Cmd::RadioSetAlias(idx, edit.clone()));
+                                        cmd = Some(Cmd::RadioSetAlias(slot.clone(), edit.clone()));
                                     }
 
                                     let info = if !slot.valid {
@@ -177,4 +188,70 @@ impl App {
             self.send(c);
         }
     }
+}
+
+fn role_buttons(ui: &mut egui::Ui, data: &RadioPanelData) -> Option<Cmd> {
+    let active = data.slots.iter().find(|slot| slot.active)?;
+    let mut cmd = None;
+    ui.horizontal_wrapped(|ui| {
+        for (role, label) in [
+            (Role::Local, tr("Wired", "本地有线")),
+            (Role::Host, tr("Wireless host", "无线主机")),
+            (Role::Remote, tr("Remote", "无线从机")),
+            (Role::Auto, "AUTO"),
+        ] {
+            let enabled = role != data.settings.role_setting
+                && data.settings.pair_state != RadioPairState::Running
+                && (role != Role::Host || (active.valid && !data.settings.safe_mode));
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                cmd = Some(Cmd::RadioRoute(role, active.clone()));
+            }
+        }
+    });
+    cmd
+}
+
+fn cycle_settings(ui: &mut egui::Ui, data: &RadioPanelData) -> Option<Cmd> {
+    let (mode, limit) = match &data.cycle {
+        Ok(Some(policy)) => *policy,
+        Ok(None) => return None,
+        Err(error) => {
+            ui.weak(error);
+            return None;
+        }
+    };
+    let mut selected = mode;
+    let mut upper = limit;
+    let labels = [
+        tr("Paired only", "仅已配对槽位"),
+        tr("All slots", "全部槽位"),
+        tr("Custom limit", "自定义上限"),
+    ];
+    ui.add_enabled_ui(data.settings.pair_state != RadioPairState::Running, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Short press", "短按切换"));
+            egui::ComboBox::from_id_salt("cycle-mode")
+                .selected_text(labels[usize::from(selected)])
+                .show_ui(ui, |ui| {
+                    for (i, label) in labels.iter().enumerate() {
+                        ui.selectable_value(&mut selected, i as u8, *label);
+                    }
+                });
+            if selected == 2 {
+                egui::ComboBox::from_id_salt("cycle-limit")
+                    .width(82.0)
+                    .selected_text(format!("1–{upper}"))
+                    .show_ui(ui, |ui| {
+                        for n in 1..=8 {
+                            ui.selectable_value(&mut upper, n, format!("1–{n}"));
+                        }
+                    });
+            }
+        });
+        ui.weak(tr(
+            "Auto-saved. Select an empty slot below to pair.",
+            "自动保存到探针。新增配对请在下方选择空槽。",
+        ));
+    });
+    ((selected, upper) != (mode, limit)).then_some(Cmd::RadioCycle(selected, upper))
 }

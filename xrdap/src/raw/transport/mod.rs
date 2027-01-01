@@ -36,6 +36,12 @@ pub trait Transport: Send {
     /// Human-readable description, e.g. `USB XRobot-XRDAP-xxxx`.
     fn describe(&self) -> String;
 
+    /// USB descriptor serial for a probe opened through its USB interface.
+    /// Non-USB transports do not have a USB interface or an EP0.
+    fn usb_serial(&self) -> Option<&str> {
+        None
+    }
+
     /// 探针报告的 DAP 包长（USB 的 IN 传输长度依赖它）。
     ///
     /// The DAP packet size reported by the probe (USB IN transfers depend on it).

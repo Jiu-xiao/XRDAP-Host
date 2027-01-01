@@ -288,6 +288,10 @@ impl Transport for UsbTransport {
         format!("USB {}", self.serial)
     }
 
+    fn usb_serial(&self) -> Option<&str> {
+        Some(&self.serial)
+    }
+
     // 控制口：EP0 厂商请求，发给 DAP 接口。SEND（0x01，OUT）送请求，RECV（0x02，IN）取应答；
     // 应答没好时 RECV 返回 0 字节，稍后重试。固件没有控制口、或请求超过 EP0 的 OUT 缓冲时 SEND
     // 被 STALL，返回 Ok(None)。

@@ -138,6 +138,9 @@ enum RemotePeer {
 /// 模拟 1 对多无线配对槽位。
 #[derive(Clone)]
 struct SimRadioSlots {
+    cycle: (u8, u8),
+    role: control::RadioRoleSetting,
+    alias: [String; 8],
     active_slot: u8,
     valid_mask: u8,
     online_mask: u8,
@@ -395,6 +398,9 @@ impl Sim {
         st.target_present =
             (valid_mask & (1 << active)) != 0 && slot_has_target[usize::from(active)];
         st.radio_slots = Some(SimRadioSlots {
+            cycle: (0, 8),
+            role: control::RadioRoleSetting::Auto,
+            alias: std::array::from_fn(|_| String::new()),
             active_slot: active,
             valid_mask,
             online_mask,
@@ -645,7 +651,20 @@ impl State {
             }
             OP_DIAG => self.handle_diag(req),
             OP_UART_CONFIG => self.handle_uart_config(req),
+            xrdap::raw::control::OP_RADIO_CYCLE => {
+                let Some(rs) = self.radio_slots.as_mut() else {
+                    return vec![op, CONTROL_UNSUPPORTED];
+                };
+                match req {
+                    [_] => {}
+                    [_, m @ 0..=2, n @ 1..=8] => rs.cycle = (*m, *n),
+                    _ => return vec![op, STATUS_BAD_REQUEST],
+                }
+                vec![op, 0, rs.cycle.0, rs.cycle.1]
+            }
             OP_RADIO_SETTINGS => self.handle_radio_settings(req),
+            control::OP_RADIO_SET_ROLE => self.handle_radio_role(req),
+            control::OP_RADIO_SET_ALIAS => self.handle_radio_alias(req),
             OP_RADIO_PEERS => self.handle_radio_peers(req),
             OP_RADIO_SELECT_SLOT => self.handle_radio_select_slot(req),
             OP_RADIO_CLEAR_SLOT => self.handle_radio_clear_slot(req),
@@ -677,9 +696,15 @@ impl State {
         let mut out = vec![0u8; control::RADIO_SETTINGS_RESPONSE_SIZE];
         out[0] = OP_RADIO_SETTINGS;
         out[1] = STATUS_OK;
-        out[2] = 0; // AUTO
+        use control::{RadioRole, RadioRoleSetting as Role};
+        out[2] = rs.role as u8;
         out[4] = u8::from(active_valid);
-        out[6] = if active_valid { 1 } else { 2 }; // Host / Remote standby
+        out[6] = match rs.role {
+            Role::Auto if active_valid => RadioRole::Host,
+            Role::Auto | Role::Remote => RadioRole::Remote,
+            Role::Local => RadioRole::Local,
+            Role::Host => RadioRole::Host,
+        } as u8;
         out[7] = 0; // Idle
         out[8..12].copy_from_slice(&(0x1000u32 + u32::from(rs.active_slot)).to_le_bytes());
         if active_valid {
@@ -687,6 +712,40 @@ impl State {
             out[17] = rs.active_slot;
         }
         out
+    }
+
+    fn handle_radio_role(&mut self, req: &[u8]) -> Vec<u8> {
+        let op = control::OP_RADIO_SET_ROLE;
+        let Some(ref mut rs) = self.radio_slots else {
+            return vec![op, CONTROL_UNSUPPORTED];
+        };
+        let [_, raw] = req else {
+            return vec![op, RADIO_STATUS_BAD_REQUEST];
+        };
+        let Some(role) = control::RadioRoleSetting::from_u8(*raw) else {
+            return vec![op, RADIO_STATUS_BAD_REQUEST];
+        };
+        rs.role = role;
+        vec![op, STATUS_OK]
+    }
+
+    fn handle_radio_alias(&mut self, req: &[u8]) -> Vec<u8> {
+        let op = control::OP_RADIO_SET_ALIAS;
+        let Some(ref mut rs) = self.radio_slots else {
+            return vec![op, CONTROL_UNSUPPORTED];
+        };
+        let [_, slot, alias @ ..] = req else {
+            return vec![op, RADIO_STATUS_BAD_REQUEST];
+        };
+        if *slot >= RADIO_MAX_SLOTS || alias.len() > control::RADIO_ALIAS_MAX || alias.contains(&0)
+        {
+            return vec![op, RADIO_STATUS_BAD_REQUEST];
+        }
+        let Ok(name) = std::str::from_utf8(alias) else {
+            return vec![op, RADIO_STATUS_BAD_REQUEST];
+        };
+        rs.alias[usize::from(*slot)] = name.to_owned();
+        vec![op, STATUS_OK, *slot]
     }
 
     fn handle_radio_peers(&self, req: &[u8]) -> Vec<u8> {
@@ -734,6 +793,8 @@ impl State {
             out[11] = 0xAA;
             out[16] = slot;
         }
+        let alias = rs.alias[usize::from(slot)].as_bytes();
+        out[23..23 + alias.len()].copy_from_slice(alias);
         out
     }
 
@@ -762,12 +823,14 @@ impl State {
             rs.valid_mask = 0;
             rs.online_mask = 0;
             rs.slot_has_target = [false; 8];
+            rs.alias.iter_mut().for_each(String::clear);
             self.target_present = false;
         } else if req[1] < RADIO_MAX_SLOTS {
             let bit = 1u8 << req[1];
             rs.valid_mask &= !bit;
             rs.online_mask &= !bit;
             rs.slot_has_target[usize::from(req[1])] = false;
+            rs.alias[usize::from(req[1])].clear();
             if req[1] == rs.active_slot {
                 self.target_present = false;
             }
